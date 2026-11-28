@@ -1,4 +1,4 @@
-# groundtruth
+# Assay
 
 **A robustness bench for web agents, built on an environment you own — so "did the agent succeed?" is a SQL query, not a guess.**
 
@@ -14,7 +14,7 @@ Most web-agent evals run against the live web. That has three problems nobody fi
 2. **The world drifts.** Prices change, carts expire, layouts get redesigned. A failure today might be the site, not the agent.
 3. **You can't experiment.** You can't move Amazon's checkout button to see if the agent still finds it.
 
-groundtruth fixes all three by owning the website. The shop is ~300 lines of FastAPI + SQLite that we wrote, so we can:
+Assay fixes all three by owning the website. The shop is ~300 lines of FastAPI + SQLite that we wrote, so we can:
 
 - **grade by reading the database** — the truth, not a picture of it
 - **reset to an identical world** for every single case
@@ -200,7 +200,7 @@ your CI to fail a build when your agent regresses. Full guide: **[docs/ci.md](do
 ## Repo layout
 
 ```
-groundtruth/
+assay/
 ├── app/                      the shop — the environment under test
 │   ├── main.py               routes: login, browse, cart, checkout, orders, cancel
 │   ├── db.py                 connection, password hashing, seed data
@@ -333,7 +333,7 @@ This comes last on purpose: it's meaningless without the v1 no-memory baseline t
 
 ## Solari integration
 
-[Solari](https://getsolari.com) rents cloud browsers, sandboxes (microVMs that boot from a snapshot in about a second), and desktops behind one API key. groundtruth uses two of them. Docs: [docs.getsolari.com](https://docs.getsolari.com). Examples: [solari-cookbook](https://github.com/solari-sdk/solari-cookbook).
+[Solari](https://getsolari.com) rents cloud browsers, sandboxes (microVMs that boot from a snapshot in about a second), and desktops behind one API key. Assay uses two of them. Docs: [docs.getsolari.com](https://docs.getsolari.com). Examples: [solari-cookbook](https://github.com/solari-sdk/solari-cookbook).
 
 ```bash
 pip install -e ".[solari]"      # solari-browser + solari-sandbox
@@ -354,7 +354,7 @@ base = await client.create(template="base", timeout_ms=600_000)
 await base.connect()
 # upload the repo with base.files.write(...), then:
 await base.commands.run("python3", args=["-m", "pip", "install", "-e", "."], cwd="/app")
-snap_id = await base.snapshot("groundtruth-shop")
+snap_id = await base.snapshot("assay-shop")
 await base.kill()
 ```
 
@@ -408,4 +408,4 @@ blob = await solari.sessions.download_replay(session_id)       # rrweb NDJSON, a
 
 ### Why Solari fits this project
 
-The cookbook's `browser-page-assertions-py` example makes the same point this project is built on: a recorded, screenshotted run can still land on the wrong page, so a recording proves the run *happened*, not that it *succeeded*. groundtruth takes that to its conclusion — the recording is for debugging; the database is for grading.
+The cookbook's `browser-page-assertions-py` example makes the same point this project is built on: a recorded, screenshotted run can still land on the wrong page, so a recording proves the run *happened*, not that it *succeeded*. Assay takes that to its conclusion — the recording is for debugging; the database is for grading.

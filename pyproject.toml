@@ -1,5 +1,5 @@
 [project]
-name = "groundtruth"
+name = "assay"
 version = "0.1.0"
 description = "A robustness bench for web agents, built on an environment you own."
 readme = "README.md"

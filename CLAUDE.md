@@ -5,8 +5,11 @@ check that *certifies* whether it actually did the job (to *assay* is to test so
 true quality). "Did the agent succeed?" is a **SQL query against a SQLite database**, not an
 LLM's guess about a screenshot.
 
-> `groundtruth` is the internal codename — the repo dir, the `app/`+`bench/` modules, the env,
-> and the memory graph all keep that name; **Assay** is the product/brand on top.
+> Everything is named **Assay**: the GitHub repo (`DhruvDS2/assay`), the local dir
+> (`~/personal-projects/assay`), the Python package, and the memory graph. The old codename
+> `groundtruth` is retired. The only leftover is the `GT_` prefix on env vars (`GT_DB_PATH`,
+> `GT_SECRET_KEY`, …), kept so existing `.env` files and Solari snapshots still work.
+> "Ground truth" in prose and `test_ground_truth.py` mean the concept, not the old name.
 
 The core bet: own the website, so we can (1) grade by reading the database, (2) reset to an
 identical world per case, and (3) mutate the site on purpose to measure what breaks the agent.
@@ -182,7 +185,7 @@ Two distinct knowledge graphs live in this project — don't conflate them:
    no-memory baseline, so it comes last.
 
 2. **My working memory across sessions on this repo** — stored as linked files under
-   `~/.claude/projects/-Users-dhruvsharma-Desktop-groundtruth/memory/`, forming a knowledge graph:
+   `~/.claude/projects/-Users-dhruvsharma-personal-projects-assay/memory/`, forming a knowledge graph:
    each memory file is a **node**, and `[[wikilink]]` references between them are **edges**.
    Prefer linking related memories over writing standalone facts, so the memory is a navigable
    graph rather than a flat list. `MEMORY.md` is the index. See that directory for the current graph.

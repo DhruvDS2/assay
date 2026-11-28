@@ -33,7 +33,7 @@ class LoginRequired(Exception):
 
 def create_app(db_path: str | Path, secret_key: str = "dev-only-secret") -> FastAPI:
     """Build a shop bound to one database file. One case = one app = one DB."""
-    app = FastAPI(title="groundtruth shop", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Assay shop", docs_url=None, redoc_url=None)
     app.add_middleware(SessionMiddleware, secret_key=secret_key)
     app.state.db_path = str(db_path)
 
