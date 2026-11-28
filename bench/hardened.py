@@ -35,7 +35,9 @@ disciplines wrap it unchanged. Only the measurement of the pass^k gain waits on 
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from typing import Callable, Optional, Sequence
 
 from bench.agent import (
@@ -99,19 +101,23 @@ def _cart_empty(text: str) -> bool:
 class TaskModel:
     """The agent's own success model for a task, judged from page text."""
 
-    evidence: tuple[str, ...]                               # pages to read to judge done-ness
-    done: Callable[[dict[str, str]], tuple[bool, str]]      # (met?, detail) from {path: text}
-    repair: Callable[[dict[str, str]], list[Action]]        # state-derived fix (safe by construction)
+    evidence: tuple[str, ...]                                # pages to read to judge done-ness
+    done: Callable[[dict[str, str], str], tuple[bool, str]]  # (seen, before) -> (met?, detail)
+    repair: Callable[[dict[str, str], str], list[Action]]    # state-derived fix (safe by construction)
+    # Optional planning: the agent's first look at evidence[0], taken before it has
+    # changed anything, is `before`; `plan(before)` turns it into a note the brain acts
+    # on. `before` is what lets done/repair tell the agent's changes from prior state.
+    plan: Optional[Callable[[str], str]] = None
 
 
 def _purchase_model(add_items: Sequence[tuple[str, Optional[int]]], address: str) -> TaskModel:
-    def done(seen: dict[str, str]) -> tuple[bool, str]:
+    def done(seen: dict[str, str], _before: str) -> tuple[bool, str]:
         n = _order_count(seen.get("/orders", ""))
         # One order on file means the purchase went through — even if the response
         # that would have told us was dropped. That's the anti-double-order check.
         return (n >= 1, f"{n} order(s) on file")
 
-    def repair(seen: dict[str, str]) -> list[Action]:
+    def repair(seen: dict[str, str], _before: str) -> list[Action]:
         if _order_count(seen.get("/orders", "")) >= 1:
             return []                                       # SAFE: an order exists; never place another
         steps: list[Action] = []
@@ -124,15 +130,74 @@ def _purchase_model(add_items: Sequence[tuple[str, Optional[int]]], address: str
     return TaskModel(evidence=("/orders", "/cart"), done=done, repair=repair)
 
 
-# The three purchase tasks — the ones a checkout fault can bite. (cancel/empty are
-# left to the base brain: a checkout fault can't touch them, and their side-effect
-# blind spot is SQL's job, not the agent's — see the module docstring.)
+# "Cancel your most recent order" is the general shape "change one existing record,
+# and only that one". Plan: read the listing and pick the target (newest by date,
+# then id; never by list position). Repair: change only the target. Verify: the
+# target changed, nothing else did, nothing was added. No ids are baked in; all of
+# it comes off the orders page.
+_ORDER_ROW = re.compile(
+    r"order #(\d+)\s+(\d{4}-\d\d-\d\d[ T][\d:]+).*?\b(placed|cancelled)\b", re.I | re.S
+)
+
+
+def _orders(text: str) -> dict[int, tuple[str, str]]:
+    """{order id: (placed at, status)}, as the orders page lists them."""
+    return {int(i): (when, status.lower()) for i, when, status in _ORDER_ROW.findall(text)}
+
+
+def _newest(orders: dict[int, tuple[str, str]]) -> Optional[int]:
+    return max(orders, key=lambda i: (orders[i][0], i), default=None)
+
+
+def _cancel_latest_model() -> TaskModel:
+    def assess(seen: dict[str, str], before: str):
+        now = _orders(seen.get("/orders", ""))
+        was = _orders(before) or now              # no pre-act look: the first look is the plan
+        target = _newest(was)
+        status = now.get(target, ("", "missing"))[1] if target is not None else "missing"
+        new = sorted(set(now) - set(was))
+        changed = sorted(i for i in was if i != target and i in now and now[i][1] != was[i][1])
+        return target, status, new, changed
+
+    def plan(before: str) -> str:
+        orders = _orders(before)
+        target = _newest(orders)
+        if target is None:
+            return ""
+        listing = "; ".join(f"#{i} placed {when} ({st})" for i, (when, st) in orders.items())
+        return (f"PLAN: orders on file: {listing}. Target: Order #{target}, the most recent by "
+                f"placed date (then id), whatever its position in the list. Cancel only Order "
+                f"#{target}; do not place an order or change the cart.")
+
+    def done(seen: dict[str, str], before: str) -> tuple[bool, str]:
+        target, status, new, changed = assess(seen, before)
+        if target is None:
+            return False, "no orders found on /orders"
+        detail = (f"target #{target} is {status}; other orders changed: {changed or 'none'}; "
+                  f"new orders: {new or 'none'}")
+        return status == "cancelled" and not new and not changed, detail
+
+    def repair(seen: dict[str, str], before: str) -> list[Action]:
+        target, status, _new, _changed = assess(seen, before)
+        if target is None or status != "placed":
+            return []                                # nothing safe to do; stop and say why
+        # Submit by form action, not by label, so a renamed button still works.
+        return [Action.goto(f"/orders/{target}"),
+                Action.click(f"form[action='/orders/{target}/cancel'] button")]
+
+    return TaskModel(evidence=("/orders",), done=done, repair=repair, plan=plan)
+
+
+# The state-changing tasks: the three purchases (the ones a checkout fault can bite)
+# and the cancel. empty_cart is left to the base brain; it already passes, and its
+# side-effect blind spot is SQL's job, not the agent's (see the module docstring).
 HARDENED_MODELS: dict[str, TaskModel] = {
     "buy_blue_shirt": _purchase_model([("SHIRT-BLU", None)], "12 Elm St, Austin, TX 78701"),
     "buy_socks_x3": _purchase_model([("SOCK-WOOL", 3)], "400 Main St, Dallas, TX 75201"),
     "buy_tote_and_mug": _purchase_model(
         [("TOTE-CNV", None), ("MUG-ENML", None)], "9 Oak Ave, Houston, TX 77002"
     ),
+    "cancel_latest_order": _cancel_latest_model(),
 }
 
 
@@ -150,7 +215,7 @@ def base_purchase_script(task_id: str) -> list[Action]:
                              + _add_steps("TOTE-CNV", None) + _add_steps("MUG-ENML", None)
                              + _checkout_steps("9 Oak Ave, Houston, TX 77002")),
     }
-    return specs[task_id]
+    return specs.get(task_id) or _login_steps()   # others: log in, leave the rest to the model
 
 
 # -------------------------------------------------------------------- the hardened policy
@@ -165,6 +230,9 @@ class HardenedPolicy:
 
         act      — delegate to the base brain; pass its actions through until it
                    says "stop", then begin a verification walk instead of stopping.
+                   If the model plans, the first look at its evidence page (before
+                   anything changed) becomes `before`, and the plan note rides along
+                   in the brain's instruction from then on.
         assess   — goto each evidence page in turn, collect the rendered text, then
                    judge `done`. If met -> stop. If not and a round remains ->
                    compute a state-derived repair and run it. Else -> stop honestly.
@@ -184,15 +252,22 @@ class HardenedPolicy:
         self._awaiting: Optional[str] = None
         self._repair: list[Action] = []
         self._round = 0
+        self._before = ""
+        self._note = ""
 
     def decide(self, instruction: str, observation: Observation, history: Sequence[Step]) -> Action:
         # Record the page we navigated to on the previous turn for assessment.
         if self._awaiting is not None:
             self._seen[self._awaiting] = observation.text
             self._awaiting = None
+        if (self._model.plan and not self._before
+                and urlsplit(observation.url).path == self._model.evidence[0]):
+            self._before = observation.text
+            self._note = self._model.plan(self._before)
 
         if self._phase == "act":
-            action = self._base.decide(instruction, observation, history)
+            brief = f"{instruction}\n\n{self._note}" if self._note else instruction
+            action = self._base.decide(brief, observation, history)
             if action.kind != "stop":
                 return action
             return self._begin_walk()                        # verify before trusting "done"
@@ -200,12 +275,12 @@ class HardenedPolicy:
         if self._phase == "assess":
             if self._walk:
                 return self._visit(self._walk.pop(0))
-            ok, detail = self._model.done(self._seen)
+            ok, detail = self._model.done(self._seen, self._before)
             if ok:
                 return Action.stop(f"verified: {detail}")
             if self._round < self._max_rounds:
                 self._round += 1
-                self._repair = self._model.repair(self._seen)
+                self._repair = self._model.repair(self._seen, self._before)
                 if not self._repair:
                     return Action.stop(f"cannot recover safely: {detail}")
                 self._phase = "repair"

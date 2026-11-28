@@ -115,9 +115,8 @@ def hardened_llm_policy_for(
     Build the hardened real-brain agent for a task.
 
     Mirrors `hardened_policy_for`, but the base brain is an `LLMPolicy` instead of
-    a scripted stand-in. A task with no hardening model (cancel/empty) gets a bare
-    `LLMPolicy` — nothing to verify-before-stop or recover for a non-purchase task
-    that a checkout fault can't touch.
+    a scripted stand-in. A task with no hardening model (empty_cart) gets a bare
+    `LLMPolicy`.
     """
     from bench.hardened import HARDENED_MODELS
 
@@ -134,7 +133,7 @@ def hardened_llm_run_fn(*, model: str = "claude-opus-4-8"):
     mutation matrix — A2 measured on the SAME axis as the A1 baseline, so the two are
     directly comparable. `policy_run_fn` drives it against each cell's mutated shop; a
     fresh hardened policy per case picks up that task's TaskModel (purchase tasks get
-    verify-before-stop; cancel/empty fall back to a bare LLMPolicy — see HARDENED_MODELS).
+    verify-before-stop, cancel gets plan + verify; empty_cart falls back to a bare LLMPolicy).
 
     Keyless to construct; acquires the model client lazily on first `decide`. Point the
     CLI at it:  python -m bench eval --agent bench.a2_measure:hardened_llm_run_fn

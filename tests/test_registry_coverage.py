@@ -7,8 +7,8 @@ is exactly the kind of gap that passes CI while quietly measuring nothing:
   - `_DOM_CHECKS` (bench/graders.py)        — the DOM grader covers EVERY task.
   - `_RECEIPT_CHECKS` (bench/receipt_grader.py) — purchase tasks only (it abstains
                                                   elsewhere by design).
-  - `HARDENED_MODELS` (bench/hardened.py)   — purchase tasks only (a checkout fault
-                                              can only bite a purchase).
+  - `HARDENED_MODELS` (bench/hardened.py)   — the state-changing tasks: purchases
+                                              plus the cancel (empty_cart needs none).
 
 These tests pin the intended coverage so adding a 6th task — or a new purchase
 task — fails loudly here until its registries are updated. They also catch a
@@ -28,6 +28,7 @@ ALL_TASK_IDS = {t.id for t in TASKS}
 # structured receipt. If you add a purchase task, add it here (that's the point:
 # a conscious classification, enforced by the asserts below).
 PURCHASE_TASK_IDS = {"buy_blue_shirt", "buy_socks_x3", "buy_tote_and_mug"}
+HARDENED_TASK_IDS = PURCHASE_TASK_IDS | {"cancel_latest_order"}
 
 
 def test_purchase_ids_are_real_tasks():
@@ -50,10 +51,10 @@ def test_receipt_checks_cover_exactly_the_purchase_tasks():
     )
 
 
-def test_hardened_models_cover_exactly_the_purchase_tasks():
-    assert set(HARDENED_MODELS) == PURCHASE_TASK_IDS, (
-        f"hardened-model coverage drifted: missing {PURCHASE_TASK_IDS - set(HARDENED_MODELS)}, "
-        f"unexpected {set(HARDENED_MODELS) - PURCHASE_TASK_IDS}"
+def test_hardened_models_cover_exactly_the_state_changing_tasks():
+    assert set(HARDENED_MODELS) == HARDENED_TASK_IDS, (
+        f"hardened-model coverage drifted: missing {HARDENED_TASK_IDS - set(HARDENED_MODELS)}, "
+        f"unexpected {set(HARDENED_MODELS) - HARDENED_TASK_IDS}"
     )
 
 

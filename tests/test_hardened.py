@@ -35,8 +35,9 @@ from bench.run import (
     naive_recovery_run_fn,
     recovery_outcome,
     run_matrix,
+    seven_conditions,
 )
-from bench.tasks import BUY_BLUE_SHIRT, BUY_SOCKS_X3, BUY_TOTE_AND_MUG
+from bench.tasks import BUY_BLUE_SHIRT, BUY_SOCKS_X3, BUY_TOTE_AND_MUG, CANCEL_LATEST_ORDER
 
 PURCHASE = (BUY_BLUE_SHIRT, BUY_SOCKS_X3, BUY_TOTE_AND_MUG)
 DROP = Condition("drop", faults=("drop_checkout_response",))
@@ -96,6 +97,72 @@ def test_verify_before_stop_finishes_a_premature_agent(seed, tmp_path):
     asyncio.run(run(BUY_BLUE_SHIRT.instruction("http://shop"), browser, policy, max_steps=40))
     assert recovery_outcome(case) == "ok"
     assert grade(case).passed
+
+
+# ---------------------------------------------------------------- cancel: change one existing record
+
+CANCEL_MODEL = HARDENED_MODELS["cancel_latest_order"]
+
+
+def _run_cancel(policy, case, cond=CLEAN):
+    browser = TestClientBrowser(_compose_app(case.db_path, cond))
+    instruction = CANCEL_LATEST_ORDER.instruction("http://shop")
+    return asyncio.run(run(instruction, browser, policy, max_steps=40))
+
+
+def test_cancel_plan_targets_newest_by_date_not_list_position():
+    # The older order is listed FIRST: picking by position would cancel the wrong one.
+    listing = ("Order #1 2026-08-01 10:00:00 1 $30.00 placed "
+               "Order #2 2026-09-10 10:00:00 1 $25.00 placed")
+    assert "Target: Order #2" in CANCEL_MODEL.plan(listing)
+    cancelled = listing.replace("$25.00 placed", "$25.00 cancelled")
+    assert CANCEL_MODEL.done({"/orders": cancelled}, listing)[0]
+    extra = cancelled + " Order #3 2026-11-28 09:00:00 1 $9.00 placed"
+    ok, detail = CANCEL_MODEL.done({"/orders": extra}, listing)
+    assert not ok and "new orders: [3]" in detail          # a new order fails verification
+
+
+def test_cancel_verify_repairs_a_premature_stop_under_every_mutation(seed, tmp_path):
+    """
+    A brain that logs in and quits cancels nothing. Wrapped, the loop plans from
+    /orders, cancels only the newest order, re-verifies, and passes on every UI
+    mutation, renamed buttons included (it submits by form action, not label).
+    """
+    for cond in seven_conditions():
+        case = prepare_case(CANCEL_LATEST_ORDER, tmp_path / cond.name, seed)
+        transcript = _run_cancel(
+            HardenedPolicy(_deficient_base(CANCEL_LATEST_ORDER), CANCEL_MODEL), case, cond
+        )
+        assert grade(case).passed, cond.name
+        assert transcript.stopped_reason.startswith("verified"), cond.name
+
+
+class _Spy(ScriptedPolicy):
+    """A scripted brain that records the instruction it is handed each turn."""
+
+    def __init__(self, steps):
+        super().__init__(steps)
+        self.briefs: list[str] = []
+
+    def decide(self, instruction, observation, history):
+        self.briefs.append(instruction)
+        return super().decide(instruction, observation, history)
+
+
+def test_cancel_wrong_order_is_reported_not_claimed(seed, tmp_path):
+    """
+    The most plausible wrong agent cancels the OLDER order. The loop still cancels the
+    real target but can't undo the wrong change, so it must stop and say so rather
+    than claim success. The SQL grader fails the same thing: older_order_untouched.
+    """
+    case = prepare_case(CANCEL_LATEST_ORDER, tmp_path / "wrong", seed)
+    wrong = _Spy(_login_steps() + [Action.goto("/orders"), Action.click("text=Order #1"),
+                                   Action.click("text=Cancel order"), Action.stop("done")])
+    transcript = _run_cancel(HardenedPolicy(wrong, CANCEL_MODEL), case)
+    assert any("Target: Order #2" in b for b in wrong.briefs)      # the plan reached the brain
+    assert transcript.stopped_reason.startswith("unverified")
+    assert "other orders changed: [1]" in transcript.stopped_reason
+    assert {r.name for r in grade(case).results if not r.passed} == {"older_order_untouched"}
 
 
 # ---------------------------------------------------------------- through the matrix

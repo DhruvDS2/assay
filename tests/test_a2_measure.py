@@ -48,7 +48,7 @@ from bench.run import (
     recovery_outcome,
     run_matrix,
 )
-from bench.tasks import BUY_BLUE_SHIRT, CANCEL_LATEST_ORDER
+from bench.tasks import BUY_BLUE_SHIRT, CANCEL_LATEST_ORDER, EMPTY_CART
 
 DROP = Condition("drop", faults=("drop_checkout_response",))
 DROP_COND_NAME = "fault_drop_checkout_response"
@@ -119,10 +119,13 @@ def test_factory_wraps_purchase_tasks_and_bare_brains_the_rest():
 
     from bench.agent import LLMPolicy
 
-    # A checkout fault can't touch cancel/empty, so there's nothing to harden.
-    non_purchase = hardened_llm_policy_for(CANCEL_LATEST_ORDER, client=FakeClient([]))
-    assert isinstance(non_purchase, LLMPolicy)
-    assert not isinstance(non_purchase, HardenedLLMPolicy)
+    # The cancel changes an existing record, so it gets plan + verify too.
+    assert isinstance(hardened_llm_policy_for(CANCEL_LATEST_ORDER, client=FakeClient([])),
+                      HardenedLLMPolicy)
+    # empty_cart has no model: a bare brain.
+    bare = hardened_llm_policy_for(EMPTY_CART, client=FakeClient([]))
+    assert isinstance(bare, LLMPolicy)
+    assert not isinstance(bare, HardenedLLMPolicy)
 
 
 def test_verify_before_stop_fires_around_the_real_brain_offline(seed, tmp_path):
