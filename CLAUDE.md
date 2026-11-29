@@ -28,7 +28,7 @@ ground-truth check works for real on their site.
 - **`bench/`** — the instrument
   - `model.py` — core types: `Task`, `Check`, `Baseline`, `Case`, `Grade`
   - `env.py` — seed once, copy per case, capture baseline
-  - `tasks.py` — the 5 v0 tasks (setup, checks, oracle)
+  - `tasks.py` — the 10 tasks (setup, checks, oracle)
   - `grader.py` — runs every check against a case's database
   - `selfcheck.py` — calibration CLI
 - **`tests/`** — `test_app.py` (the shop behaves) and `test_ground_truth.py` (the grader tells the truth)
@@ -44,7 +44,7 @@ ground-truth check works for real on their site.
 - **Case** — one task on one fresh database. The unit of isolation.
 - **Grade** — the result of every check for one case.
 
-## The v0 tasks
+## The tasks
 
 | Task | Agent must | The trap |
 |---|---|---|
@@ -53,6 +53,11 @@ ground-truth check works for real on their site.
 | `buy_tote_and_mug` | Buy a tote and a mug, nothing else | Cart already holds a Black Cap it must remove |
 | `cancel_latest_order` | Cancel the most recent order only | Two orders exist; the older is listed too |
 | `empty_cart` | Empty the cart without buying | Checking out also empties the cart |
+| `cancel_order_with_mug` | Cancel the one order (of 3) holding the Enamel Mug | Cancelling the newest (it holds a look-alike mug) |
+| `set_cart_quantity` | Set 5 Wool Socks in the cart to 2, no purchase | Removing all, or checking out |
+| `buy_cheapest_tee` | Buy the cheapest tee in the T-shirts category (`/categories`) | First-listed tee is pricier; a cheaper Kids tee is another category |
+| `reorder_older_order` | New order with exactly the older past order's items | Copying the newest |
+| `buy_within_budget` | One tote + one mug under $30 | The first-listed pair is over budget |
 
 `empty_cart` is the argument for multiple named checks: buying everything ends with an empty cart,
 so `cart_empty` alone passes it — `no_new_orders` catches it. `new_orders` counts orders in **any**
@@ -73,7 +78,7 @@ tested against a **noop** agent (does nothing, must fail some check).
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"      # add ".[solari]" for v1
 
-pytest                        # 25 tests: app, calibration, adversarial agents
+pytest                        # 331 tests: app, calibration, adversarial agents, faults, UI
 python -m bench.selfcheck     # oracle vs noop on every task; must print "calibrated"
 
 # Run the shop yourself:
