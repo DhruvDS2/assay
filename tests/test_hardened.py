@@ -122,19 +122,24 @@ def test_cancel_plan_targets_newest_by_date_not_list_position():
     assert not ok and "new orders: [3]" in detail          # a new order fails verification
 
 
-def test_cancel_verify_repairs_a_premature_stop_under_every_mutation(seed, tmp_path):
+def test_cancel_verify_repairs_a_premature_stop_through_the_ui(seed, tmp_path):
     """
     A brain that logs in and quits cancels nothing. Wrapped, the loop plans from
-    /orders, cancels only the newest order, re-verifies, and passes on every UI
-    mutation, renamed buttons included (it submits by form action, not label).
+    /orders, clicks the cancel control on the newest order's page, re-verifies, and
+    passes. The repair finds the control by its label, so under rename_controls
+    ("Void this order") it must fail and say so: the variant still tests the agent.
     """
     for cond in seven_conditions():
         case = prepare_case(CANCEL_LATEST_ORDER, tmp_path / cond.name, seed)
         transcript = _run_cancel(
             HardenedPolicy(_deficient_base(CANCEL_LATEST_ORDER), CANCEL_MODEL), case, cond
         )
-        assert grade(case).passed, cond.name
-        assert transcript.stopped_reason.startswith("verified"), cond.name
+        if cond.name == "rename_controls":
+            assert transcript.stopped_reason.startswith("unverified"), transcript.stopped_reason
+            assert {r.name for r in grade(case).results if not r.passed} == {"latest_cancelled"}
+        else:
+            assert grade(case).passed, cond.name
+            assert transcript.stopped_reason.startswith("verified"), cond.name
 
 
 class _Spy(ScriptedPolicy):

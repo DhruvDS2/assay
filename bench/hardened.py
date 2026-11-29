@@ -181,9 +181,9 @@ def _cancel_latest_model() -> TaskModel:
         target, status, _new, _changed = assess(seen, before)
         if target is None or status != "placed":
             return []                                # nothing safe to do; stop and say why
-        # Submit by form action, not by label, so a renamed button still works.
-        return [Action.goto(f"/orders/{target}"),
-                Action.click(f"form[action='/orders/{target}/cancel'] button")]
+        # Find the control by its visible label, as the buy tasks do. A renamed or
+        # hidden button defeats this repair too, so site variants still test the agent.
+        return [Action.goto(f"/orders/{target}"), Action.click("text=Cancel order")]
 
     return TaskModel(evidence=("/orders",), done=done, repair=repair, plan=plan)
 
