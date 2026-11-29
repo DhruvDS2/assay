@@ -66,10 +66,10 @@ _ICONS = {
 }
 
 
-def icon(name: str, label: str = "") -> str:
-    """An inline stroke SVG. Decorative unless a label is given."""
+def icon(name: str, label: str = "", cls: str = "") -> str:
+    """An inline stroke SVG. Decorative unless a label is given; `cls` adds classes."""
     a11y = f'role="img" aria-label="{esc(label)}"' if label else 'aria-hidden="true"'
-    return f'<svg class="icon" viewBox="0 0 24 24" {a11y}>{_ICONS[name]}</svg>'
+    return f'<svg class="icon{" " + cls if cls else ""}" viewBox="0 0 24 24" {a11y}>{_ICONS[name]}</svg>'
 
 
 def chip(kind: str, text: str) -> str:

@@ -139,11 +139,19 @@ def build_run_payload(summary, *, agent: str, conditions: str, trials: int,
     }
 
 
-def _push(summary, args) -> tuple[bool, str]:
+def _cost(summary) -> float | None:
+    """The run's real API cost from per-trial token usage (None when nothing was metered)."""
+    from bench.compare import run_cost
+    from bench.view import trials_from_summary
+
+    return run_cost(trials_from_summary(summary))
+
+
+def _push(summary, args, gate_ok: bool) -> tuple[bool, str]:
     import httpx
 
-    payload = build_run_payload(summary, agent=args.agent,
-                                conditions=args.conditions, trials=args.trials)
+    payload = build_run_payload(summary, agent=args.agent, conditions=args.conditions,
+                                trials=args.trials, cost_usd=_cost(summary), gate_passed=gate_ok)
     url = args.push_url.rstrip("/") + "/api/runs"
     try:
         r = httpx.post(url, headers={"X-API-Key": args.push_key or ""}, json=payload, timeout=30.0)
@@ -181,15 +189,15 @@ def main(argv: list[str] | None = None) -> int:
         # Step traces first, so they survive even if rendering the report fails.
         traces = Path(args.report).with_suffix(".trace.jsonl")
         traces.write_text(summary.trace_jsonl())
-        write_report(summary, args.report,
+        write_report(summary, args.report, agent=args.agent, cost_usd=_cost(summary),
                      title="Assay — agent eval",
-                     subtitle=f"agent={args.agent} · conditions={args.conditions} · trials={args.trials}")
+                     subtitle=f"conditions={args.conditions} · trials={args.trials}")
 
     push_msg = None
     if args.push_url:
         if not args.push_key:
             raise SystemExit("--push-url requires --push-key")
-        _, push_msg = _push(summary, args)
+        _, push_msg = _push(summary, args, gate_ok)
 
     if args.json:
         out = _summary_dict(summary, args, gate_ok, reasons)
@@ -246,6 +254,7 @@ def _eval_agents(args) -> int:
             summary, min_pass_rate=args.min_pass_rate, allow_skips=args.allow_skips)
 
     if args.report:
+        from bench.compare import render_comparison
         from bench.report import write_report
 
         report = Path(args.report)
@@ -254,9 +263,10 @@ def _eval_agents(args) -> int:
         for s, (_, summary) in zip(slugs, results):
             report.with_name(f"{report.stem}.{s}.trace.jsonl").write_text(summary.trace_jsonl())
         report.with_name(f"{report.stem}.compare.json").write_text(json.dumps(rows, indent=2))
-        first, summary = results[0]
-        write_report(summary, report, title="Assay — agent eval",
-                     subtitle=f"agent={first} · conditions={args.conditions} · trials={args.trials}")
+        first, summary = results[0]     # one report: the comparison, then the first agent's matrix
+        write_report(summary, report, agent=first, cost_usd=_cost(summary),
+                     prelude=render_comparison(rows), title="Assay — agent comparison",
+                     subtitle=f"conditions={args.conditions} · trials={args.trials}")
 
     if args.json:
         print(json.dumps(rows, indent=2))

@@ -126,10 +126,19 @@ def test_hardened_row_matches_its_own_trials(two_agents):
     assert hardened["recovery"] == {c: {"recovered": r, "fired": f} for c, (r, f) in per_fault.items()}
     assert hardened["recovery"]["fault_session_expiry"] == {"recovered": 0, "fired": 1}
     assert hardened["fired"] == sum(f for _, f in per_fault.values())
-    side_effect = {"no_new_orders", "exactly_one_new_order"}
-    assert hardened["double_actions"] == sum(
-        any(not ok and (n in side_effect or n.endswith("_untouched")) for n, ok, _ in t["checks"])
-        for t in trials) > 0
+    # Double actions = an extra or wrong state change. A failed exactly_one_new_order with
+    # 0 orders is the agent doing nothing, so it must not count.
+    def extra(n, ok, d):
+        if ok:
+            return False
+        if n == "exactly_one_new_order":
+            return int(d.split()[0]) >= 2
+        return n == "no_new_orders" or n.endswith("_untouched")
+    did_nothing = [t for t in trials
+                   if any(n == "exactly_one_new_order" and not ok and d.startswith("0 new orders")
+                          for n, ok, d in t["checks"])]
+    assert did_nothing                                         # the case being guarded exists here
+    assert hardened["double_actions"] == sum(any(extra(*c) for c in t["checks"]) for t in trials)
     assert all("usage" not in t for t in trials) and hardened["cost_usd"] is None
 
 
@@ -157,22 +166,25 @@ def test_terminal_and_html_comparison(two_agents):
 # --------------------------------------------------------------- crafted side effects
 
 
-def _cg(trial: int, *checks: tuple[str, bool]) -> CellGrade:
-    g = Grade("t", tuple(CheckResult(n, ok, "") for n, ok in checks))
+def _cg(trial: int, *checks: tuple) -> CellGrade:
+    g = Grade("t", tuple(CheckResult(n, ok, d[0] if d else "") for n, ok, *d in checks))
     return CellGrade("t", "clean", trial, "passed" if g.passed else "failed", grade=g)
 
 
 def test_a_failed_side_effect_check_counts_as_a_double_action():
     summary = RunSummary.from_cell_grades([
-        _cg(0, ("correct_items", True), ("exactly_one_new_order", False)),
+        _cg(0, ("correct_items", True),
+            ("exactly_one_new_order", False, "2 new orders created (want exactly 1)")),   # twice
+        _cg(5, ("correct_items", False),
+            ("exactly_one_new_order", False, "0 new orders created (want exactly 1)")),   # did nothing
         _cg(1, ("cancelled", True), ("older_order_untouched", False)),
         _cg(2, ("correct_items", False), ("exactly_one_new_order", True)),   # wrong, not double
         _cg(3, ("cart_empty", True), ("no_new_orders", True)),
         CellGrade("t", "clean", 4, "skipped"),
     ])
     [row] = compare([("crafted", summary)])
-    assert row["double_actions"] == 2
-    assert (row["planned"], row["attempted"], row["skipped"], row["passed"]) == (5, 4, 1, 1)
+    assert row["double_actions"] == 2                 # trials 0 and 1, not the 0-order trial 5
+    assert (row["planned"], row["attempted"], row["skipped"], row["passed"]) == (6, 5, 1, 1)
     assert row["fired"] == 0 and row["recovery_rate"] is None
 
 
@@ -231,3 +243,11 @@ def test_single_agent_flag_is_unchanged(tmp_path):
     assert code == 0 and summary["agent"] == "oracle" and summary["passed"] == 1
     assert (tmp_path / "r.trace.jsonl").exists()
     assert not (tmp_path / "r.compare.json").exists()
+
+
+def test_the_report_puts_the_comparison_above_the_first_agents_matrix(two_agents):
+    _, rows, report = two_agents
+    page = report.read_text()
+    assert page.index('id="compare-title"') < page.index('class="drawer-host"')  # comparison, then matrix
+    assert "oracle · full matrix" in page                                       # the first agent's matrix
+    assert all(r["agent"] in page for r in rows)

@@ -292,9 +292,6 @@ DASH = "—"   # an unknown value, never a placeholder number
 
 # Layout the design system has no class for yet (a centered auth page, a row of
 # actions, a vertical stack, a shrinkable grid column). Token values only.
-_ROW = "display:flex;align-items:center;gap:var(--s-2);flex-wrap:wrap"
-_STACK = "display:flex;flex-direction:column;gap:var(--s-2)"
-_STACK_LG = "display:flex;flex-direction:column;gap:var(--s-4)"
 
 # (key, label, icon). Only Runs and Matrix have pages; the rest render disabled.
 _NAV = (("runs", "Runs", "runs"), ("matrix", "Matrix", "grid"), ("review", "Review queue", "inbox"),
@@ -304,7 +301,7 @@ _STATUS_CHIP = {"passed": "pass", "failed": "fail", "skipped": "warn"}
 
 
 def _logo() -> str:
-    return ui.icon("logo").replace('class="icon"', 'class="icon brand-mark"', 1)
+    return ui.icon("logo", cls="brand-mark")
 
 
 def _page(title: str, body: str) -> str:
@@ -379,9 +376,9 @@ def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[st
         f'<a class="brand" href="/">{_logo()}<span>Assay</span><span class="label">{esc(tenant.slug)}</span></a>'
         + "".join(items) +
         '<p class="sidebar-foot">Runs on Solari sandboxes · DB-graded</p></nav>'
-        '<div style="min-width:0">'
+        '<div class="shell-content">'
         f'<header class="topbar"><nav class="crumbs" aria-label="Breadcrumb">{"".join(trail)}</nav>'
-        f'<div style="{_ROW}">{actions}'
+        f'<div class="row">{actions}'
         '<form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form>'
         '</div></header>'
         f'<main class="main">{main}</main></div></div>'
@@ -390,7 +387,7 @@ def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[st
 
 
 def _heading(title: str, sub: str) -> str:
-    return f'<header data-enter style="{_STACK}"><h1>{esc(title)}</h1><p class="muted">{sub}</p></header>'
+    return f'<header class="stack-md" data-enter><h1>{esc(title)}</h1><p class="muted">{sub}</p></header>'
 
 
 # -- login
@@ -401,12 +398,11 @@ def _login_html(error: str = "", email: str = "") -> str:
     err = (f'<p class="form-error" id="login-error" role="alert">{ui.icon("alert")}{esc(error)}</p>'
            if error else "")
     body = (
-        '<main style="min-height:100vh;display:grid;place-items:center;padding:var(--s-4)">'
-        '<form class="card" method="post" action="/login" data-enter '
-        'style="width:100%;max-width:var(--drawer-w)">'
-        f'<div class="card-body" style="{_STACK_LG}">'
+        '<main class="auth">'
+        '<form class="card auth-card" method="post" action="/login" data-enter>'
+        '<div class="card-body stack-lg">'
         f'<span class="brand">{_logo()}<span>Assay</span></span>'
-        f'<div style="{_STACK}"><h1>Sign in</h1>'
+        '<div class="stack-md"><h1>Sign in</h1>'
         '<p class="muted">View your eval runs, each graded by SQL against its own database.</p></div>'
         '<div class="field"><label for="email">Email</label>'
         f'<input class="input" id="email" name="email" type="email" autocomplete="username" '
@@ -509,9 +505,9 @@ def _trace_tab(view: dict) -> str:
         cards.append(
             f'<section class="card" id="{esc(_anchor(cell, t))}" data-enter>'
             f'<div class="card-head"><h2 class="mono">{esc(cell["task"])}</h2>'
-            f'<div style="{_ROW}"><span class="muted mono">{esc(cell["variant"])} · trial {t["trial"]}</span>'
+            f'<div class="row"><span class="muted mono">{esc(cell["variant"])} · trial {t["trial"]}</span>'
             f'{ui.chip(_STATUS_CHIP.get(t["status"], "neutral"), t["status"])}</div></div>'
-            f'<div class="card-body" style="{_STACK_LG}">{timeline}{final}</div></section>'
+            f'<div class="card-body stack-lg">{timeline}{final}</div></section>'
         )
     return "".join(cards) or _empty("No trials", "This run has no trial records.", icon="runs")
 

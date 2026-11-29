@@ -349,6 +349,7 @@ def test_summary_tab_embeds_render_summary(tmp_path, real_summary, fake_partials
     client = _client(store)
     rid = _push(client, key, build_run_payload(real_summary, agent="hardened", conditions="clean",
                                                trials=1, cost_usd=0.42))
+    fake_partials["views"].clear()       # building the payload renders the report (uses the partial too)
     page = _login(client).get(f"/runs/{rid}?tab=summary").text
 
     (view,) = fake_partials["views"]
@@ -484,3 +485,19 @@ def test_logout_clears_the_session(tmp_path):
     assert client.get("/", follow_redirects=False).status_code == 200
     client.post("/logout")
     assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_summary_tab_renders_the_real_shared_partial(tmp_path, real_summary):
+    """No stand-ins: the Summary tab is the report's own render_summary markup."""
+    from bench.report import render_summary
+
+    store = _store(tmp_path)
+    tenant, key = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _client(store)
+    rid = _push(client, key, build_run_payload(real_summary, agent="hardened", conditions="clean",
+                                               trials=1, gate_passed=True))
+    page = _login(client).get(f"/runs/{rid}?tab=summary").text
+    assert 'class="sidebar"' in page and "data-drawer-host" in page
+    assert page.count('class="heat heat-') == len(real_summary.cells)        # one button per cell
+    assert all(f'id="panel-{c.task_id}--{c.condition}"' in page for c in real_summary.cells)
+    assert render_summary.__module__ == "bench.report"

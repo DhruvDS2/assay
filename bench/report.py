@@ -254,7 +254,7 @@ def _status(t: dict) -> str:
 
 
 def render_report(view: "dict | RunSummary", *, title: Optional[str] = None,
-                  subtitle: Optional[str] = None) -> str:
+                  subtitle: Optional[str] = None, prelude: str = "") -> str:
     """
     The full self-contained page (tokens.css + motion.js inlined, no external
     requests). `view` is a run view; a RunSummary is also accepted so the existing
@@ -272,7 +272,7 @@ def render_report(view: "dict | RunSummary", *, title: Optional[str] = None,
         '<main class="main">'
         f'<div class="stack" data-enter><h1>{esc(agent)} · full matrix</h1><p class="muted">{esc(shape)}</p>'
         + (f'<p class="muted">{esc(subtitle)}</p>' if subtitle else "")
-        + f"</div>{render_summary(view)}</main></div>"
+        + f"</div>{prelude}{render_summary(view)}</main></div>"
     )
     return document(title or f"{agent} · full matrix · Assay", body, assets="inline")
 
@@ -286,13 +286,16 @@ def write_report(
     agent: Optional[str] = None,
     cost_usd: Optional[float] = None,
     baseline_pass_rate: Optional[float] = None,
+    prelude: str = "",
 ) -> Path:
-    """Render an in-memory RunSummary to `path`. Cost and baseline only when actually known."""
+    """Render an in-memory RunSummary to `path`. Cost and baseline only when actually known.
+    `prelude` is markup placed above the matrix (e.g. bench.compare.render_comparison)."""
     view = run_view(trials_from_summary(summary), agent=agent or "",
                     cost_usd=cost_usd, baseline_pass_rate=baseline_pass_rate)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_report(view, title=title, subtitle=subtitle), encoding="utf-8")
+    path.write_text(render_report(view, title=title, subtitle=subtitle, prelude=prelude),
+                    encoding="utf-8")
     return path
 
 

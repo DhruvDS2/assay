@@ -6,7 +6,8 @@ through `run_matrix` from fresh databases and hands the per-agent `RunSummary`s 
 `compare`. A row puts the honest numbers side by side: planned / attempted /
 skipped (skipped is never folded into failed), passed, pass rate over planned and
 over attempted, pass^k cells, recovery under faults (only trials where the fault
-actually fired count), double actions (trials that failed a side-effect check), and
+actually fired count), double actions (trials that made an extra or wrong state change:
+an unwanted order, a second order, or a record they should not have touched), and
 cost. Cost comes from the token usage each trial recorded. It is None when nothing
 was metered, never an estimate.
 """
@@ -59,8 +60,20 @@ def slug(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-.") or "agent"
 
 
+_N_NEW_ORDERS = re.compile(r"^(\d+) new orders? created")
+
+
 def _double_action(record: dict) -> bool:
-    return any(not ok and is_side_effect_check(name) for name, ok, _detail in record["checks"])
+    """A failed side-effect check that means the agent did something extra or wrong.
+    exactly_one_new_order also fails on 0 orders; that is doing nothing, not twice."""
+    for name, ok, detail in record["checks"]:
+        if ok or not is_side_effect_check(name):
+            continue
+        m = _N_NEW_ORDERS.match(detail or "") if name == "exactly_one_new_order" else None
+        if m and int(m.group(1)) < 2:
+            continue
+        return True
+    return False
 
 
 def compare(results: list[tuple[str, RunSummary]]) -> list[dict]:
