@@ -222,7 +222,7 @@ def _drawer(view: dict) -> str:
         '<div class="drawer-host" data-drawer-host>'
         f'<div class="drawer-main">{_matrix(view)}</div>'
         '<aside class="drawer card" data-drawer hidden inert aria-label="Cell details">'
-        '<div class="drawer-panel"><div class="drawer-head"><span class="label">Failure detail</span>'
+        '<div class="drawer-panel"><div class="drawer-head"><span class="label">Cell detail</span>'
         f'<button class="btn btn-icon" type="button" data-drawer-close aria-label="Close drawer">{icon("x")}</button></div>'
         '<div class="drawer-body" data-drawer-body aria-live="polite"></div></div></aside>'
         + "".join(_panel(view["cells"][c["id"]]) for r in view["rows"] for c in r["cells"])
@@ -266,13 +266,13 @@ def render_report(view: "dict | RunSummary", *, title: Optional[str] = None,
     shape = (f'{_plural(len(view["tasks"]), "task")} × {_plural(len(view["variants"]), "variant")} × '
              f'{_plural(view["trials_per_cell"], "trial")} · graded by reading the shop database')
     body = (
-        '<header class="topbar"><nav class="crumbs" aria-label="Breadcrumb"><span>Runs</span>'
+        '<div class="page"><header class="topbar"><nav class="crumbs" aria-label="Breadcrumb"><span>Runs</span>'
         f'{icon("chevron")}<span aria-current="page">{esc(agent)}</span></nav>'
         f'<div>{_status(view["totals"])}</div></header>'
         '<main class="main">'
-        f'<div data-enter><h1>{esc(agent)} · full matrix</h1><p class="muted">{esc(shape)}</p>'
+        f'<div class="stack" data-enter><h1>{esc(agent)} · full matrix</h1><p class="muted">{esc(shape)}</p>'
         + (f'<p class="muted">{esc(subtitle)}</p>' if subtitle else "")
-        + f"</div>{render_summary(view)}</main>"
+        + f"</div>{render_summary(view)}</main></div>"
     )
     return document(title or f"{agent} · full matrix · Assay", body, assets="inline")
 

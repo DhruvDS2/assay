@@ -118,8 +118,8 @@ Empty value (unknown, e.g. cost not metered): render `—` with sub "not metered
     <tbody data-enter-rows><tr><td class="task">cancel_latest_order</td>
       <td><button class="heat heat-0" data-cell="cancel_latest_order--clean" aria-pressed="false"
            aria-label="cancel_latest_order on clean: 0 of 3 passed">0/3</button></td>…
-      <td class="heat-total">0/21</td></tr></tbody>
-    <tfoot><tr><td class="label">Total</td><td class="heat-total">12/15</td>…</tr></tfoot>
+      <td><span class="heat-total">0/21</span></td></tr></tbody>
+    <tfoot><tr><td class="label">Total</td><td><span class="heat-total">12/15</span></td>…</tr></tfoot>
   </table></div>
 </div>
 ```
@@ -130,7 +130,7 @@ Empty value (unknown, e.g. cost not metered): render `—` with sub "not metered
   <div class="drawer-main">…matrix card…</div>
   <aside class="drawer card" data-drawer hidden inert aria-label="Cell details">
     <div class="drawer-panel">
-      <div class="drawer-head"><span class="label">Failure detail</span>
+      <div class="drawer-head"><span class="label">Cell detail</span>
         <button class="btn btn-icon" data-drawer-close aria-label="Close drawer">…x…</button></div>
       <div class="drawer-body" data-drawer-body aria-live="polite"></div>
     </div>
@@ -170,6 +170,8 @@ Empty value (unknown, e.g. cost not metered): render `—` with sub "not metered
     <main class="main">…</main></div>
 </div>
 ```
+
+**Layout helpers**: `.page` wraps a standalone page (no shell) and centers its `.main`; `.stack` / `.stack-md` stack children vertically with a 4px / 8px gap (e.g. an H1 over its subline).
 
 **Table row**: `.table`, hover bg `--row-hover`, numbers in `.num` (mono, right-aligned). A whole-row link is `<tr class="is-link">` whose first cell holds the `<a>` (it stretches over the row; focus ring on the row).
 
