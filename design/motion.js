@@ -1,0 +1,125 @@
+/* Assay motion: enter stagger, count-up, failure drawer. Vanilla, no deps.
+   Every duration/easing is read from design/tokens.css custom properties.
+   Load it in <head> (it marks <html class="js"> before first paint). See DESIGN.md. */
+(function () {
+  "use strict";
+  var root = document.documentElement;
+  root.classList.add("js");
+  var reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  function token(name) { return getComputedStyle(root).getPropertyValue(name).trim(); }
+  function ms(name) { var v = token(name); return v.endsWith("ms") ? parseFloat(v) : parseFloat(v) * 1000 || 0; }
+  function px(name) { return parseFloat(token(name)) || 0; }
+
+  // Enter: fade + rise, staggered per section ([data-enter]) and per row inside
+  // a [data-enter-rows] container. transform/opacity only.
+  function enter() {
+    var ease = token("--ease"), dur = ms("--dur-enter"), rise = px("--rise");
+    var sectionGap = ms("--stagger-section"), rowGap = ms("--stagger-row");
+    var sections = document.querySelectorAll("[data-enter]");
+    sections.forEach(function (el, i) {
+      var delay = Math.min(i, 10) * sectionGap;
+      el.animate(
+        [{ opacity: 0, transform: "translateY(" + rise + "px)" }, { opacity: 1, transform: "none" }],
+        { duration: dur, delay: delay, easing: ease, fill: "both" }
+      );
+      el.querySelectorAll("[data-enter-rows] > *").forEach(function (row, j) {
+        row.animate(
+          [{ opacity: 0, transform: "translateY(" + rise / 2 + "px)" }, { opacity: 1, transform: "none" }],
+          { duration: dur, delay: delay + Math.min(j, 14) * rowGap, easing: ease, fill: "both" }
+        );
+      });
+    });
+  }
+
+  // Count-up: <span data-count="73.3" data-decimals="1">73.3</span>. The final
+  // value is already in the markup, so no-JS and reduced-motion show it as is.
+  function countUp() {
+    if (reduce.matches) return;
+    var dur = ms("--dur-count");
+    document.querySelectorAll("[data-count]").forEach(function (el) {
+      var to = parseFloat(el.getAttribute("data-count"));
+      var dp = parseInt(el.getAttribute("data-decimals") || "0", 10);
+      if (!isFinite(to)) return;
+      var start = performance.now();
+      function frame(now) {
+        var t = Math.min(1, (now - start) / dur);
+        var eased = 1 - Math.pow(1 - t, 4);            // easeOutQuart
+        el.textContent = (to * eased).toFixed(dp);
+        if (t < 1) requestAnimationFrame(frame);
+      }
+      el.textContent = (0).toFixed(dp);
+      requestAnimationFrame(frame);
+    });
+  }
+
+  // Drawer. Markup (DESIGN.md "drawer"): a [data-drawer-host] holding cells
+  // ([data-cell="<id>"]), one <template id="panel-<id>"> per cell, and an
+  // <aside data-drawer> with [data-drawer-body] and a [data-drawer-close] button.
+  function drawers() {
+    document.querySelectorAll("[data-drawer-host]").forEach(function (host) {
+      var drawer = host.querySelector("[data-drawer]");
+      var body = host.querySelector("[data-drawer-body]");
+      if (!drawer || !body) return;
+      var current = null, opener = null, seq = 0;
+
+      function fill(id) {
+        var tpl = document.getElementById("panel-" + id);
+        body.replaceChildren(tpl ? tpl.content.cloneNode(true) : document.createTextNode(""));
+      }
+      function select(btn) {
+        host.querySelectorAll("[data-cell]").forEach(function (b) {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+      }
+      function open(btn) {
+        var id = btn.getAttribute("data-cell");
+        if (id === current) return close();
+        opener = btn;
+        select(btn);
+        var mine = ++seq;
+        if (current === null) {                       // closed -> open
+          fill(id);
+          drawer.hidden = false;
+          drawer.removeAttribute("inert");
+          void drawer.offsetWidth;                     // commit the closed state so it transitions
+          host.classList.add("is-open");
+        } else {                                       // open -> cross-fade the content
+          body.classList.add("is-swapping");          // out: fade + rise
+          setTimeout(function () {
+            if (mine !== seq) return;                  // a later click won
+            fill(id);
+            body.style.transition = "none";            // jump below, then rise in
+            body.style.transform = "translateY(" + px("--rise-swap") + "px)";
+            void body.offsetWidth;
+            body.style.transition = "";
+            body.classList.remove("is-swapping");
+            body.style.transform = "";
+          }, ms("--dur-swap"));
+        }
+        current = id;
+      }
+      function close() {
+        host.classList.remove("is-open");
+        select(null);
+        current = null;
+        drawer.setAttribute("inert", "");
+        setTimeout(function () { if (current === null) drawer.hidden = true; }, ms("--dur-drawer"));
+        if (opener) opener.focus();
+      }
+
+      host.addEventListener("click", function (e) {
+        var btn = e.target.closest("[data-cell]");
+        if (btn && host.contains(btn)) return open(btn);
+        if (e.target.closest("[data-drawer-close]")) close();
+      });
+      host.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && current !== null) close();
+      });
+    });
+  }
+
+  function init() { enter(); countUp(); drawers(); }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
