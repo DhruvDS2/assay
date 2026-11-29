@@ -35,7 +35,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Form, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.db import connect, hash_password, verify_password
@@ -578,6 +581,27 @@ def _not_found_html(tenant: Tenant, runs: list[Run]) -> str:
                   main=main)
 
 
+_ERRORS = {
+    404: ("Page not found", "There's nothing at this address."),
+    405: ("Page not found", "There's nothing at this address."),
+    500: ("Something went wrong", "The dashboard hit an error rendering this page. "
+                                  "Your runs are safe; try again in a moment."),
+}
+
+
+def _error_html(tenant: Optional[Tenant], runs: list[Run], status: int) -> str:
+    """Any browser-facing error: inside the shell when signed in, a centered card when not."""
+    title, text = _ERRORS.get(status, _ERRORS[500])
+    if tenant:
+        main = _empty(title, esc(text), icon="alert", action='<a class="btn" href="/">Back to runs</a>')
+        return _shell(tenant, runs, title=title, crumbs=[("Runs", "/"), (title, "")], main=main)
+    body = (f'<main class="auth"><div class="auth-card">'
+            + _empty(title, esc(text), icon="alert",
+                     action='<a class="btn btn-primary" href="/login">Sign in</a>')
+            + "</div></main>")
+    return _page(title, body)
+
+
 # -------------------------------------------------------------------- the app
 
 
@@ -588,6 +612,31 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
     def current_tenant(request: Request) -> Optional[Tenant]:
         tid = request.session.get("tenant_id")
         return store.tenant_by_id(tid) if tid else None
+
+    # Errors: browser routes get a design-system page; /api/* keeps FastAPI's JSON.
+    def error_page(request: Request, status: int) -> HTMLResponse:
+        try:
+            tenant = current_tenant(request)
+            runs = store.list_runs(tenant) if tenant else []
+        except Exception:                 # the error may be the store itself: show the signed-out page
+            tenant, runs = None, []
+        return HTMLResponse(_error_html(tenant, runs, status), status_code=status)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def on_http_error(request: Request, exc: StarletteHTTPException):
+        if request.url.path.startswith("/api/"):
+            return await http_exception_handler(request, exc)
+        return error_page(request, exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def on_bad_request(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/"):
+            return await request_validation_exception_handler(request, exc)
+        return error_page(request, 404)   # e.g. /runs/abc: there's no such page
+
+    @app.exception_handler(Exception)
+    async def on_server_error(request: Request, exc: Exception):
+        return error_page(request, 500)
 
     @app.get("/health")
     def health():

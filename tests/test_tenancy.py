@@ -501,3 +501,27 @@ def test_summary_tab_renders_the_real_shared_partial(tmp_path, real_summary):
     assert page.count('class="heat heat-') == len(real_summary.cells)        # one button per cell
     assert all(f'id="panel-{c.task_id}--{c.condition}"' in page for c in real_summary.cells)
     assert render_summary.__module__ == "bench.report"
+
+
+def test_browser_errors_render_the_error_page_and_api_errors_stay_json(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    store = _store(tmp_path)
+    store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = TestClient(create_control_app(store), raise_server_exceptions=False)
+
+    signed_out = client.get("/nope")
+    assert signed_out.status_code == 404 and "Page not found" in signed_out.text
+    assert 'class="sidebar"' not in signed_out.text and 'href="/login"' in signed_out.text
+
+    client.post("/login", data={"email": "ops@acme.com", "password": "pw"})
+    for path in ("/nope", "/runs/abc"):                       # unknown page, bad run id
+        r = client.get(path)
+        assert r.status_code == 404 and "Page not found" in r.text and 'class="sidebar"' in r.text
+
+    assert client.get("/api/nope").json() == {"detail": "Not Found"}   # API clients keep JSON
+
+    monkeypatch.setattr(store, "list_runs", lambda *a, **k: 1 / 0)
+    boom = client.get("/")
+    assert boom.status_code == 500 and "Something went wrong" in boom.text
+    assert "ZeroDivisionError" not in boom.text                        # no internals leak
