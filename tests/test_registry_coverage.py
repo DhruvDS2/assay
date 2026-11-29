@@ -7,8 +7,9 @@ is exactly the kind of gap that passes CI while quietly measuring nothing:
   - `_DOM_CHECKS` (bench/graders.py)        — the DOM grader covers EVERY task.
   - `_RECEIPT_CHECKS` (bench/receipt_grader.py) — purchase tasks only (it abstains
                                                   elsewhere by design).
-  - `HARDENED_MODELS` (bench/hardened.py)   — the state-changing tasks: purchases
-                                              plus the cancel (empty_cart needs none).
+  - `HARDENED_MODELS` (bench/hardened.py)   — the v0 state-changing tasks: purchases
+                                              plus the cancel (empty_cart needs none;
+                                              later tasks are deliberately untuned).
 
 These tests pin the intended coverage so adding a 6th task — or a new purchase
 task — fails loudly here until its registries are updated. They also catch a
@@ -27,8 +28,11 @@ ALL_TASK_IDS = {t.id for t in TASKS}
 # The purchase tasks — the ones a checkout fault can bite and the ones with a
 # structured receipt. If you add a purchase task, add it here (that's the point:
 # a conscious classification, enforced by the asserts below).
-PURCHASE_TASK_IDS = {"buy_blue_shirt", "buy_socks_x3", "buy_tote_and_mug"}
-HARDENED_TASK_IDS = PURCHASE_TASK_IDS | {"cancel_latest_order"}
+PURCHASE_TASK_IDS = {"buy_blue_shirt", "buy_socks_x3", "buy_tote_and_mug",
+                     "buy_cheapest_tee", "reorder_older_order", "buy_within_budget"}
+# The hardened agent is deliberately NOT tuned for the tasks added after v0, so it
+# pins the original state-changing tasks only (the v0 purchases plus the cancel).
+HARDENED_TASK_IDS = {"buy_blue_shirt", "buy_socks_x3", "buy_tote_and_mug", "cancel_latest_order"}
 
 
 def test_purchase_ids_are_real_tasks():

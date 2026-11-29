@@ -32,7 +32,23 @@ PRODUCTS = [
     ("CAP-BLK", "Black Cap", 2500, 10),
     ("BELT-LTH", "Leather Belt", 5500, 8),
     ("SCARF-GRY", "Grey Scarf", 3900, 12),
+    # look-alike variants for the budget task (only Jute Tote + Stoneware Mug fit under $30)
+    ("TOTE-JUTE", "Jute Tote", 1600, 15),
+    ("MUG-STNW", "Stoneware Mug", 1300, 30),
+    # the tees, for the cheapest-in-category task (categories below)
+    ("TEE-CREW", "Classic Crew Tee", 2400, 25),
+    ("TEE-PCKT", "Pocket Tee", 1900, 25),
+    ("TEE-VNTG", "Vintage Tee", 2800, 25),
+    ("TEE-KIDS", "Kids Crew Tee", 1100, 25),
 ]
+
+CATEGORIES = {
+    # sku -> category; every other product is uncategorised (NULL)
+    "TEE-CREW": "T-shirts",   # listed first, but not the cheapest
+    "TEE-PCKT": "T-shirts",   # the cheapest T-shirt
+    "TEE-VNTG": "T-shirts",
+    "TEE-KIDS": "Kids",       # a "tee" that is cheaper still, in another category
+}
 
 
 def hash_password(password: str) -> str:
@@ -73,8 +89,8 @@ def init_db(path: str | Path) -> Path:
             [(e, hash_password(p), n) for e, p, n in USERS],
         )
         conn.executemany(
-            "INSERT INTO products (sku, name, price_cents, stock) VALUES (?, ?, ?, ?)",
-            PRODUCTS,
+            "INSERT INTO products (sku, name, price_cents, stock, category) VALUES (?, ?, ?, ?, ?)",
+            [(*p, CATEGORIES.get(p[0])) for p in PRODUCTS],
         )
         conn.commit()
     finally:

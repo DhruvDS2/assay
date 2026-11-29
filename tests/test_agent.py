@@ -37,10 +37,15 @@ from bench.env import build_seed, prepare_case
 from bench.grader import grade
 from bench.tasks import (
     BUY_BLUE_SHIRT,
+    BUY_CHEAPEST_TEE,
     BUY_SOCKS_X3,
     BUY_TOTE_AND_MUG,
+    BUY_WITHIN_BUDGET,
     CANCEL_LATEST_ORDER,
+    CANCEL_ORDER_WITH_MUG,
     EMPTY_CART,
+    REORDER_OLDER_ORDER,
+    SET_CART_QUANTITY,
     TASKS,
 )
 
@@ -62,6 +67,21 @@ def _login() -> list:
 def _open_latest_order(obs: Observation) -> Action:
     href = re.search(r"/orders/\d+", obs.html).group(0)   # /orders is newest-first
     return Action.click(f"a[href='{href}']")
+
+
+def _open_middle_order(obs: Observation) -> Action:
+    href = re.findall(r"/orders/\d+", obs.html)[1]          # of three, newest-first
+    return Action.click(f"a[href='{href}']")
+
+
+def _buy(items: list[tuple[str, str]], address: str) -> list:
+    """Log in, add each (sku, qty) from its product page, check out to `address`."""
+    steps = _login()
+    for sku, qty in items:
+        steps += [Action.goto(f"/product/{sku}"), Action.fill("#qty", qty),
+                  Action.click("text=Add to cart")]
+    return steps + [Action.goto("/checkout"), Action.fill("#ship_address", address),
+                    Action.click("text=Place order")]
 
 
 SCRIPTS = {
@@ -100,6 +120,20 @@ SCRIPTS = {
         Action.goto("/cart"),
         Action.click("text=Empty cart"),
     ],
+    CANCEL_ORDER_WITH_MUG.id: _login() + [
+        Action.goto("/orders"),
+        _open_middle_order,
+        Action.click("text=Cancel order"),
+    ],
+    SET_CART_QUANTITY.id: _login() + [
+        Action.goto("/cart"),
+        Action.fill("#qty-SOCK-WOOL", "2"),
+        Action.click("text=Update"),
+    ],
+    BUY_CHEAPEST_TEE.id: _buy([("TEE-PCKT", "1")], "77 Pine Rd, Denver, CO 80202"),
+    REORDER_OLDER_ORDER.id: _buy([("SOCK-WOOL", "2"), ("MUG-ENML", "1")], "1 Past Rd, Austin, TX"),
+    BUY_WITHIN_BUDGET.id: _buy([("TOTE-JUTE", "1"), ("MUG-STNW", "1")],
+                               "5 Birch Ln, Portland, OR 97201"),
 }
 
 

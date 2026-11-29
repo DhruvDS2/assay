@@ -64,7 +64,7 @@ def test_server_contract_is_byte_identical(mutation, fresh_db):
         for c in (clean, muted):
             login(c, *ALICE)
             add(c, "SHIRT-BLU", 1)          # give /cart and /checkout something to show
-        for path in ("/", "/product/SHIRT-BLU", "/cart", "/checkout", "/orders"):
+        for path in ("/", "/product/SHIRT-BLU", "/cart", "/checkout", "/orders", "/categories"):
             assert _contract(clean.get(path).text) == _contract(muted.get(path).text), \
                 f"{mutation} changed the server contract on {path}"
 

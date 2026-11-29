@@ -13,7 +13,8 @@ CREATE TABLE products (
     sku         TEXT    NOT NULL UNIQUE,
     name        TEXT    NOT NULL,
     price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-    stock       INTEGER NOT NULL CHECK (stock >= 0)
+    stock       INTEGER NOT NULL CHECK (stock >= 0),
+    category    TEXT              -- NULL = uncategorised; shown only on /categories
 );
 
 CREATE TABLE cart_items (

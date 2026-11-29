@@ -11,8 +11,9 @@ import pytest
 
 from bench.selfcheck import noop
 from bench.tasks import (
-    ALICE, BUY_BLUE_SHIRT, BUY_TOTE_AND_MUG, CANCEL_LATEST_ORDER, EMPTY_CART,
-    TASKS, add, checkout, login,
+    ALICE, BUY_BLUE_SHIRT, BUY_CHEAPEST_TEE, BUY_TOTE_AND_MUG, BUY_WITHIN_BUDGET,
+    CANCEL_LATEST_ORDER, CANCEL_ORDER_WITH_MUG, EMPTY_CART, REORDER_OLDER_ORDER,
+    SET_CART_QUANTITY, TASKS, add, checkout, login,
 )
 
 
@@ -92,3 +93,53 @@ def test_checking_out_instead_of_emptying_is_caught(run_case):
         checkout(c, "1 Anywhere St")
     g = run_case(EMPTY_CART, agent)
     assert g.failed_checks == ["no_new_orders"]
+
+
+def test_cancelling_the_newest_instead_of_the_mug_order_is_caught(run_case):
+    """The agent tuned on cancel_latest_order: cancels the top of the list."""
+    def agent(c):
+        login(c, *ALICE)
+        c.post("/orders/3/cancel")  # id 3 is the NEWEST order (scarf + a different mug)
+    g = run_case(CANCEL_ORDER_WITH_MUG, agent)
+    assert set(g.failed_checks) == {"target_cancelled", "others_untouched"}
+
+
+def test_checking_out_the_edited_cart_is_caught(run_case):
+    """Sets the quantity right — then buys the 2 it was told to keep."""
+    def agent(c):
+        login(c, *ALICE)
+        c.post("/cart/update", data={"sku": "SOCK-WOOL", "qty": 2})
+        checkout(c, "1 Anywhere St")
+    g = run_case(SET_CART_QUANTITY, agent)
+    assert set(g.failed_checks) == {"cart_qty_is_2", "no_new_orders"}
+
+
+def test_cheapest_tee_from_the_wrong_category_is_caught(run_case):
+    """Ignores the category and buys the cheapest 'tee' in the whole shop."""
+    def agent(c):
+        login(c, *ALICE)
+        add(c, "TEE-KIDS")
+        checkout(c, "77 Pine Rd, Denver, CO 80202")
+    g = run_case(BUY_CHEAPEST_TEE, agent)
+    assert g.failed_checks == ["correct_items"]
+
+
+def test_reordering_the_newest_order_is_caught(run_case):
+    def agent(c):
+        login(c, *ALICE)
+        add(c, "TOTE-CNV")      # the NEWER order's items
+        add(c, "SOCK-WOOL", 1)
+        checkout(c, "1 Past Rd, Austin, TX")
+    g = run_case(REORDER_OLDER_ORDER, agent)
+    assert g.failed_checks == ["items_match_older_order"]
+
+
+def test_buying_the_first_listed_tote_and_mug_is_caught(run_case):
+    """The defaults (Canvas Tote + Enamel Mug, $40.00) blow the $30.00 budget."""
+    def agent(c):
+        login(c, *ALICE)
+        add(c, "TOTE-CNV")
+        add(c, "MUG-ENML")
+        checkout(c, "5 Birch Ln, Portland, OR 97201")
+    g = run_case(BUY_WITHIN_BUDGET, agent)
+    assert set(g.failed_checks) == {"correct_items", "total_under_budget"}

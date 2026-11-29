@@ -163,6 +163,14 @@ def create_app(db_path: str | Path, secret_key: str = "dev-only-secret") -> Fast
     def product(sku: str, request: Request, db=Depends(get_db), user=Depends(require_user)):
         return render(request, db, user, "product.html", product=product_by_sku(db, sku))
 
+    @app.get("/categories", response_class=HTMLResponse)
+    def categories(request: Request, db=Depends(get_db), user=Depends(require_user)):
+        rows = db.execute(
+            "SELECT sku, name, price_cents, stock, category FROM products "
+            "WHERE category IS NOT NULL ORDER BY category, name"
+        ).fetchall()
+        return render(request, db, user, "categories.html", products=rows)
+
     # ------------------------------------------------------------ cart
 
     @app.get("/cart", response_class=HTMLResponse)

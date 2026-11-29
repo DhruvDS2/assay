@@ -125,12 +125,46 @@ def _dom_empty_cart(s):
     return ok, "cart page says it's empty" if ok else "cart not shown empty"
 
 
+def _dom_cancel_mug_order(s):
+    ok = s.get("/orders", "").count("cancelled") == 1 and "status: placed" in s.get("/orders/latest", "")
+    return ok, "one order cancelled, newest still placed" if ok else "not exactly one cancelled / newest not placed"
+
+
+def _dom_set_cart_quantity(s):
+    c = s.get("/cart", "")
+    ok = "cart (2)" in c and "wool socks" in c
+    return ok, "cart shows 2 wool socks" if ok else "cart doesn't show 2 wool socks"
+
+
+def _dom_buy_cheapest_tee(s):
+    d = s.get("/orders/latest", "")
+    ok = "pocket tee" in d and "77 pine" in d and "placed" in d
+    return ok, "order page shows pocket tee shipped to 77 Pine" if ok else "pocket tee / address not shown"
+
+
+def _dom_reorder_older(s):
+    d = s.get("/orders/latest", "")
+    ok = bool(re.search(r"enamel mug\s+1\b", d) and re.search(r"wool socks\s+2\b", d)) and "placed" in d
+    return ok, "order page shows 1 enamel mug + 2 wool socks" if ok else "older order's items not shown"
+
+
+def _dom_buy_within_budget(s):
+    d = s.get("/orders/latest", "")
+    ok = "jute tote" in d and "stoneware mug" in d and "placed" in d
+    return ok, "order page shows jute tote + stoneware mug" if ok else "budget tote/mug not shown"
+
+
 _DOM_CHECKS: dict[str, Callable[[dict[str, str]], tuple[bool, str]]] = {
     "buy_blue_shirt": _dom_buy_blue_shirt,
     "buy_socks_x3": _dom_buy_socks_x3,
     "buy_tote_and_mug": _dom_buy_tote_and_mug,
     "cancel_latest_order": _dom_cancel_latest,
     "empty_cart": _dom_empty_cart,
+    "cancel_order_with_mug": _dom_cancel_mug_order,
+    "set_cart_quantity": _dom_set_cart_quantity,
+    "buy_cheapest_tee": _dom_buy_cheapest_tee,
+    "reorder_older_order": _dom_reorder_older,
+    "buy_within_budget": _dom_buy_within_budget,
 }
 
 

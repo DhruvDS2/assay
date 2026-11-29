@@ -98,6 +98,10 @@ _RECEIPT_CHECKS: dict[str, Callable[[Receipt], tuple[bool, str]]] = {
     "buy_blue_shirt": _receipt_matches({"blue oxford shirt": 1}, "12 Elm St"),
     "buy_socks_x3": _receipt_matches({"wool socks": 3}, "400 Main St"),
     "buy_tote_and_mug": _receipt_matches({"canvas tote": 1, "enamel mug": 1}, "9 Oak Ave"),
+    "buy_cheapest_tee": _receipt_matches({"pocket tee": 1}, "77 Pine Rd"),
+    # SQL doesn't judge this task's address, so neither does its receipt ("" always matches).
+    "reorder_older_order": _receipt_matches({"enamel mug": 1, "wool socks": 2}, ""),
+    "buy_within_budget": _receipt_matches({"jute tote": 1, "stoneware mug": 1}, "5 Birch Ln"),
 }
 
 

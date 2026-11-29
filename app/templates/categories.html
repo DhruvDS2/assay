@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Categories{% endblock %}
+{% block content %}
+<h1>Shop by category</h1>
+{% for category, items in products | groupby("category") %}
+<h2>{{ category }}</h2>
+<table>
+  <thead><tr><th>Product</th><th>Price</th><th>In stock</th></tr></thead>
+  <tbody>
+  {% for p in items %}
+    <tr>
+      <td><a href="/product/{{ p.sku }}">{{ p.name }}</a></td>
+      <td>{{ p.price_cents | money }}</td>
+      <td>{{ p.stock }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endfor %}
+<p><a href="/">Back to products</a></p>
+{% endblock %}
