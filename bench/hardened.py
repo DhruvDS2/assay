@@ -255,6 +255,11 @@ class HardenedPolicy:
         self._before = ""
         self._note = ""
 
+    @property
+    def usage(self) -> Optional[dict]:
+        """The base brain's token usage (an LLMPolicy meters it; a script has none)."""
+        return getattr(self._base, "usage", None)
+
     def decide(self, instruction: str, observation: Observation, history: Sequence[Step]) -> Action:
         # Record the page we navigated to on the previous turn for assessment.
         if self._awaiting is not None:

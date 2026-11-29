@@ -90,9 +90,10 @@ def resolve_agent(spec: str, *, model: str | None = None) -> RunFn:
     Resolve an agent spec to a `RunFn`.
 
     `spec` is a built-in name (see `BUILTINS`) or a `module:factory` entrypoint whose
-    `factory()` returns a fresh `RunFn`. Raises `ValueError` with an actionable
-    message for an unknown name, an unimportable entrypoint, or a factory that does
-    not return a callable.
+    `factory()` returns a fresh `RunFn`; when `model` is given it is called as
+    `factory(model=model)`. Raises `ValueError` with an actionable message for an
+    unknown name, an unimportable entrypoint, or a factory that does not return a
+    callable.
     """
     built = _builtin(spec, model=model)
     if built is not None:
@@ -101,7 +102,7 @@ def resolve_agent(spec: str, *, model: str | None = None) -> RunFn:
         factory = load_entrypoint(spec)
         if not callable(factory):
             raise ValueError(f"agent entrypoint {spec!r} is not callable")
-        run_fn = factory()
+        run_fn = factory(model=model) if model else factory()
         if not callable(run_fn):
             raise ValueError(f"agent factory {spec!r} must return a RunFn (a callable)")
         return run_fn

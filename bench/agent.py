@@ -88,6 +88,7 @@ class Transcript:
     steps: tuple[Step, ...] = field(default_factory=tuple)
     stopped_reason: str = ""          # "stopped" | "max_steps" | agent's own note
     final_url: str = ""
+    usage: Optional[dict] = None      # {model, input_tokens, output_tokens} if the brain metered it
 
     @property
     def n_steps(self) -> int:
@@ -98,9 +99,13 @@ class Transcript:
         return [s for s in self.steps if s.error is not None]
 
     def trace(self) -> dict:
-        """The run as a small JSON-able record: every action taken + the final message."""
-        return {"steps": [_step_record(s) for s in self.steps if s.action.kind != "stop"],
-                "final": self.stopped_reason}
+        """The run as a small JSON-able record: every action taken + the final message
+        (+ the brain's token usage, when it metered any)."""
+        rec = {"steps": [_step_record(s) for s in self.steps if s.action.kind != "stop"],
+               "final": self.stopped_reason}
+        if self.usage is not None:
+            rec["usage"] = self.usage
+        return rec
 
 
 class AgentActionError(Exception):
@@ -186,11 +191,13 @@ async def run(
         except AgentActionError as e:   # a mistake — record it, keep going
             error = str(e)
         steps.append(Step(i, obs, action, error))
+    usage = getattr(policy, "usage", None)    # a metered brain (LLMPolicy) reports its tokens
     return Transcript(
         instruction=instruction,
         steps=tuple(steps),
         stopped_reason=reason,
         final_url=browser.url,
+        usage=dict(usage) if usage else None,
     )
 
 
@@ -600,6 +607,10 @@ class LLMPolicy:
     `decide` -> `run` -> run.py as infra failures to be retried. A model that
     answers but answers badly returns a normal action: a wrong answer is the
     flakiness we measure, never a retry.
+
+    `usage` adds up the API's own token counts over every `decide` call
+    ({model, input_tokens, output_tokens}). It stays None until a response reports
+    usage, so a trial's cost is metered, never estimated.
     """
 
     def __init__(
@@ -618,6 +629,7 @@ class LLMPolicy:
         self._model = model
         self._max_history = max_history
         self._max_tokens = max_tokens
+        self.usage: Optional[dict] = None
 
     def decide(self, instruction, observation, history) -> Action:
         prompt = self._prompt(instruction, observation, history)
@@ -629,11 +641,20 @@ class LLMPolicy:
             tool_choice={"type": "any"},     # it must act; `act` is the only tool
             messages=[{"role": "user", "content": prompt}],
         )
+        self._meter(getattr(msg, "usage", None))
         for block in msg.content:
             if getattr(block, "type", None) == "tool_use" and block.name == "act":
                 return self._to_action(block.input)
         # No tool call (e.g. a refusal): a finished-but-unhelpful turn, not infra.
         return Action.stop("model returned no action")
+
+    def _meter(self, u) -> None:
+        if u is None:
+            return
+        if self.usage is None:
+            self.usage = {"model": self._model, "input_tokens": 0, "output_tokens": 0}
+        self.usage["input_tokens"] += getattr(u, "input_tokens", 0) or 0
+        self.usage["output_tokens"] += getattr(u, "output_tokens", 0) or 0
 
     def _prompt(self, instruction, observation, history) -> str:
         recent = history[-self._max_history:]

@@ -15,6 +15,7 @@ loud here).
     python -m bench eval --agent oracle --conditions seven --trials 1 --min-pass-rate 1.0
     python -m bench eval --agent mypkg:make_agent --report runs/report.html --json
     python -m bench eval --agent llm --push-url http://127.0.0.1:8080 --push-key ak_...
+    python -m bench eval --agents llm@claude-opus-4-8,hardened --conditions full --report runs/r.html
 
 The last form closes the C1->C3 loop: after the run, it POSTs the summary + the B1
 report to a tenant's dashboard (`bench.tenancy`) so a CI eval lands where the customer
@@ -55,9 +56,15 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m bench eval",
         description="Run an agent across the matrix and gate on the SQL-truth result.",
     )
-    p.add_argument("--agent", default="oracle",
-                   help="built-in (oracle|hardened|llm) or a 'module:factory' entrypoint")
-    p.add_argument("--model", default=None, help="model id for the llm agent")
+    who = p.add_mutually_exclusive_group()
+    who.add_argument("--agent", default="oracle",
+                     help="built-in (oracle|hardened|llm) or a 'module:factory' entrypoint")
+    who.add_argument("--agents", default=None,
+                     help="compare agents in one run: comma-separated specs, each optionally "
+                          "@<model> (e.g. llm@claude-opus-4-8,hardened)")
+    p.add_argument("--model", default=None,
+                   help="model id for the llm agent (or factory(model=...)); with --agents, "
+                        "the default for specs without @<model>")
     p.add_argument("--conditions", choices=["clean", "seven", "faults", "full"],
                    default="seven")
     p.add_argument("--trials", type=int, default=3)
@@ -144,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
     from bench.run import run_matrix
 
     args = _build_parser().parse_args(argv)
+    if args.agents:
+        return _eval_agents(args)
     run_fn = resolve_agent(args.agent, model=args.model)
     tasks = _select_tasks(args.tasks)
     conditions = _conditions(args.conditions)
@@ -191,6 +200,69 @@ def main(argv: list[str] | None = None) -> int:
         print("GATE: PASS" if gate_ok else "GATE: FAIL — " + "; ".join(reasons))
 
     return 0 if gate_ok else 1
+
+
+def _eval_agents(args) -> int:
+    """--agents: the same matrix once per agent (each from fresh DBs), compared side by
+    side. The gate applies per agent; exit 1 if any agent fails it."""
+    from pathlib import Path
+
+    from bench.adapter import resolve_agent
+    from bench.compare import compare, format_comparison, slug
+    from bench.run import run_matrix
+
+    if args.push_url:
+        raise SystemExit("--push-url takes a single --agent, not --agents")
+    agents = []                                   # (label, spec, model)
+    for item in (s.strip() for s in args.agents.split(",")):
+        if item:
+            spec, _, model = item.partition("@")
+            agents.append((item, spec, model or args.model))
+    slugs = [slug(label) for label, _, _ in agents]
+    if not agents or len(set(slugs)) != len(slugs):
+        raise SystemExit(f"--agents needs distinct agent specs, got {args.agents!r}")
+    run_fns = [resolve_agent(spec, model=model) for _, spec, model in agents]  # fail before any run
+    tasks = _select_tasks(args.tasks)
+    conditions = _conditions(args.conditions)
+
+    results = []
+    for (label, _, _), run_fn in zip(agents, run_fns):
+        with tempfile.TemporaryDirectory() as tmp:    # its own seed + case DBs per agent
+            summary, _report = asyncio.run(
+                run_matrix(tasks, conditions, args.trials, root=tmp, run_fn=run_fn))
+        results.append((label, summary))
+
+    rows = compare(results)
+    for row, (_, summary) in zip(rows, results):
+        row["gate_passed"], row["gate_failures"] = _gate(
+            summary, min_pass_rate=args.min_pass_rate, allow_skips=args.allow_skips)
+
+    if args.report:
+        from bench.report import write_report
+
+        report = Path(args.report)
+        report.parent.mkdir(parents=True, exist_ok=True)
+        # Per-agent results first, so they survive even if rendering the report fails.
+        for s, (_, summary) in zip(slugs, results):
+            report.with_name(f"{report.stem}.{s}.trace.jsonl").write_text(summary.trace_jsonl())
+        report.with_name(f"{report.stem}.compare.json").write_text(json.dumps(rows, indent=2))
+        first, summary = results[0]
+        write_report(summary, report, title="Assay — agent eval",
+                     subtitle=f"agent={first} · conditions={args.conditions} · trials={args.trials}")
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print(format_comparison(rows))
+        print()
+        print(f"agents={len(rows)}  conditions={args.conditions}  trials={args.trials}")
+        if args.report:
+            print(f"report: {args.report} (agent {results[0][0]})")
+            print(f"results: {report.stem}.<agent>.trace.jsonl, {report.stem}.compare.json")
+        for row in rows:
+            print(f"GATE {row['agent']}: " + ("PASS" if row["gate_passed"]
+                                              else "FAIL — " + "; ".join(row["gate_failures"])))
+    return 0 if all(row["gate_passed"] for row in rows) else 1
 
 
 if __name__ == "__main__":
