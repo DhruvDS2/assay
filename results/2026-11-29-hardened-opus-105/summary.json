@@ -1,0 +1,30 @@
+{
+  "agent": "bench.a2_measure:hardened_llm_run_fn",
+  "model": "claude-opus-4-8",
+  "date": "2026-11-29",
+  "matrix": "5 tasks x 7 conditions (clean + 6 UI variants) x 3 trials",
+  "tasks": 5,
+  "conditions": "seven",
+  "planned": 105,
+  "attempted": 105,
+  "passed": 100,
+  "pass_rate": 0.9524,
+  "reliable_cells": 30,
+  "cells": 35,
+  "baseline": {
+    "passed": 77,
+    "planned": 105,
+    "note": "same agent and matrix on 2026-10-19, before the cancel fix"
+  },
+  "usage": {
+    "calls": 1163,
+    "input_tokens": 2022722,
+    "output_tokens": 148690
+  },
+  "cost_usd": 13.83,
+  "price_per_mtok": {
+    "input": 5.0,
+    "output": 25.0
+  },
+  "failures": "5/5 hit max_steps=25 with 0 orders: the agent re-filled the shipping address because the observation does not show typed values"
+}
