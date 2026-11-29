@@ -1,251 +1,330 @@
 """
-B1: the report — a static, self-contained HTML artifact of a matrix run.
+B1: the report, a static, self-contained HTML page of one matrix run.
 
-This is the sales-proof. A `RunSummary` is honest but terse; this turns it into a
-page a human reads top-to-bottom: the headline numbers, the matrix with the
-**worst cells first** (a green wall hides nothing; the broken cells are what a
-buyer needs to see), and for every failure the exact ground-truth checks that
-caught it — the trace that only owning the database can produce ("2 orders (want
-1)", not "the screenshot looked wrong").
+This is the sales-proof. It renders the run view (`bench.view.run_view`) on the
+design system (DESIGN.md: design/tokens.css + design/motion.js, inlined so the file
+opens offline and can be emailed as-is):
 
-Two design choices keep it a *trust* artifact, not a demo:
+  * **Header:** agent, pass/fail status, the matrix shape.
+  * **Stat cards:** pass rate (passed/planned, delta vs a baseline when one is
+    known), pass^k reliable cells, cases run, API cost ("—" when not metered).
+  * **Robustness matrix:** task x variant heat cells, **worst rows first** (a green
+    wall hides nothing; the broken rows are what a buyer needs to see).
+  * **Failure drawer:** per cell, every trial's verdict, the named ground-truth
+    checks with their actual-vs-expected detail ("0 new orders created (want
+    exactly 1)", the database's own account, not a guess about a screenshot), the
+    agent's step trace and its final message.
 
-  * **Worst-first.** Cells sort by pass rate ascending; skipped (infra never let
-    the agent try) sort above failures, because an un-run cell is a worse thing to
-    hide than a failed one. You land on the problems.
-  * **The trace is SQL, not vibes.** Each failed trial lists its failed check names
-    and their human-readable detail from `bench/grader.py` — the database's own
-    account of what went wrong. Optionally the v2 grader-comparison table rides
-    along, so the report also shows how often a *cheaper* judge would have lied.
+Every number comes from the run view; unknown values render as "—", never a guess.
+`render_summary` is the shared partial the dashboard embeds; `render_timeline` is the
+step trace it reuses on its Trace tab.
 
-Self-contained: one HTML string, inline CSS, no JS, no external assets — it opens
-anywhere and can be emailed as-is. (rrweb step-replay is the next increment; it
-needs per-run recordings the keyless harness doesn't capture yet.)
+    python -m bench.report runs/r.trace.jsonl -o runs/r.html --agent hardened
 """
 
 from __future__ import annotations
 
-from html import escape
+import argparse
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-from bench.run import Cell, RunSummary
+from bench.ui import chip, document, esc, heat_level, icon
+from bench.view import load_trials, run_view, trials_from_summary
 
-_CSS = """\
-:root { --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --skip:#6e7781; --line:#d0d7de; }
-* { box-sizing: border-box; }
-body { font: 15px/1.5 -apple-system, Segoe UI, Roboto, sans-serif; color:#1f2328;
-       margin:0; padding:2rem; max-width:980px; margin-inline:auto; }
-h1 { margin:0 0 .25rem; } h2 { margin:2rem 0 .5rem; border-bottom:1px solid var(--line);
-     padding-bottom:.25rem; } .sub { color:var(--skip); margin-top:0; }
-.cards { display:flex; gap:1rem; flex-wrap:wrap; margin:1rem 0; }
-.card { border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; min-width:9rem; }
-.card .n { font-size:1.6rem; font-weight:700; } .card .l { color:var(--skip); font-size:.85rem; }
-table { border-collapse:collapse; width:100%; margin:.5rem 0; }
-th,td { text-align:left; padding:.4rem .6rem; border-bottom:1px solid var(--line); }
-th { font-size:.8rem; text-transform:uppercase; letter-spacing:.03em; color:var(--skip); }
-.badge { display:inline-block; padding:.05rem .5rem; border-radius:999px; font-size:.8rem;
-         font-weight:600; color:#fff; }
-.ok{background:var(--ok)} .warn{background:var(--warn)} .bad{background:var(--bad)} .skip{background:var(--skip)}
-tr.row-bad td:first-child { border-left:3px solid var(--bad); }
-tr.row-warn td:first-child { border-left:3px solid var(--warn); }
-tr.row-skip td:first-child { border-left:3px solid var(--skip); }
-tr.row-ok td:first-child { border-left:3px solid var(--ok); }
-details { margin:.5rem 0; } summary { cursor:pointer; font-weight:600; }
-.trace { margin:.4rem 0 .4rem 1rem; }
-.trace li { color:var(--bad); } .trace .detail { color:var(--skip); font-family:ui-monospace,monospace; }
-.mono { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; }
-footer { margin-top:2.5rem; color:var(--skip); font-size:.85rem; }
-"""
+if TYPE_CHECKING:
+    from bench.run import RunSummary
+
+_UNNAMED = "unnamed agent"
 
 
-def _pct(x: Optional[float]) -> str:
-    return f"{x:.0%}" if x is not None else "–"
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def _cell_class(c: Cell) -> str:
-    if c.attempted == 0:
-        return "skip"
-    if c.pass_hat_k:
-        return "ok"
-    if c.passed == 0:
-        return "bad"
-    return "warn"
+def _cents(usd: float) -> int:
+    """Decimals for a dollar amount: cents for $1+, finer below so a real $0.004 isn't shown as 0.00."""
+    return 2 if usd == 0 or usd >= 1 else 4
 
 
-def _worst_first(cells) -> list[Cell]:
-    # Skipped (never attempted) first, then lowest pass-rate up. Reliable cells sink.
-    def key(c: Cell):
-        rate = c.pass_rate if c.pass_rate is not None else -1.0
-        return (rate, c.task_id, c.condition)
-    return sorted(cells, key=key)
+def _count(value: float, decimals: int = 0) -> str:
+    """A number motion.js counts up to; the final value is already in the markup."""
+    return f'<span data-count="{value:.{decimals}f}" data-decimals="{decimals}">{value:.{decimals}f}</span>'
 
 
-def _matrix_rows(cells) -> str:
-    rows = []
-    for c in _worst_first(cells):
-        kind = _cell_class(c)
-        label = {"ok": "pass^k", "warn": "flaky", "bad": "fail", "skip": "skipped"}[kind]
-        passes = f"{c.passed}/{c.attempted}" if c.attempted else "–"
-        rows.append(
-            f'<tr class="row-{kind}">'
-            f"<td class=mono>{escape(c.task_id)}</td>"
-            f"<td class=mono>{escape(c.condition)}</td>"
-            f"<td>{passes}</td><td>{_pct(c.pass_rate)}</td>"
-            f"<td>{c.skipped}</td>"
-            f'<td><span class="badge {kind}">{label}</span></td>'
-            "</tr>"
-        )
-    return "\n".join(rows)
+# ------------------------------------------------------------------ stat cards
 
 
-def _failure_traces(cells) -> str:
-    """For every cell that isn't clean pass^k, the ground-truth account per trial."""
-    blocks = []
-    for c in _worst_first(cells):
-        if c.pass_hat_k:
+def _stat(label: str, value: str, sub: str) -> str:
+    return (f'<div class="card stat" data-enter><span class="label">{esc(label)}</span>'
+            f'<span class="stat-value">{value}</span><span class="stat-sub">{sub}</span></div>')
+
+
+def _stats(view: dict) -> str:
+    t, k = view["totals"], view["trials_per_cell"]
+    pp = f'<span class="mono">{t["passed"]}/{t["planned"]}</span> passed'
+
+    rate = _count(100 * t["pass_rate"], 1) + '<span class="stat-unit">%</span>'
+    if view["delta"] is None:
+        rate_sub = f"{pp} · no baseline"
+    else:
+        pts = 100 * view["delta"]
+        cls = "delta-up mono" if pts > 0 else "delta-down mono" if pts < 0 else "mono"
+        rate_sub = f'{pp} · <span class="{cls}">{pts:+.1f} pts</span> vs baseline'
+
+    reliable = _count(t["reliable_cells"]) + f'<span class="stat-unit">/{t["cells"]}</span>'
+    reliable_sub = f"cells where all {k} trials passed" if k != 1 else "cells whose trial passed"
+
+    cases = _count(t["attempted"]) + f'<span class="stat-unit">/{t["planned"]}</span>'
+    cases_sub = f'<span class="mono">{t["skipped"]}</span> skipped'
+
+    cost = view["cost"]
+    if cost is None:
+        spend, spend_sub = "—", "not metered"
+    else:
+        usd, per = cost["usd"], cost["per_case"]
+        spend = "$" + _count(usd, _cents(usd))
+        spend_sub = ("— per case (nothing attempted)" if per is None
+                     else f'<span class="mono">${per:.{_cents(per)}f}</span> per case')
+
+    return ('<div class="stats">'
+            + _stat("Pass rate", rate, rate_sub)
+            + _stat(f"pass^{k}", reliable, reliable_sub)
+            + _stat("Cases run", cases, cases_sub)
+            + _stat("API cost", spend, spend_sub)
+            + "</div>")
+
+
+# ------------------------------------------------------------------ matrix
+
+
+def _legend(k: int) -> str:
+    """One swatch per heat band that k trials can land in, labelled with its counts."""
+    items = []
+    for band in (3, 2, 1, 0):
+        ps = [p for p in range(k, -1, -1) if heat_level(p, k) == band]
+        if not ps:
             continue
-        items = []
-        for g in c.grades:
-            if g.status == "skipped":
-                items.append(f"<li>trial {g.trial}: <b>skipped</b> — infra never let the agent run"
-                             f"{(' ('+escape(str(g.error))+')') if g.error else ''}</li>")
-                continue
-            if g.status == "passed":
-                items.append(f"<li>trial {g.trial}: passed</li>")
-                continue
-            failed = [r for r in (g.grade.results if g.grade else ()) if not r.passed]
-            detail = "".join(
-                f'<li>{escape(r.name)} — <span class=detail>{escape(r.detail)}</span></li>'
-                for r in failed
-            ) or "<li>(no check detail recorded)</li>"
-            items.append(
-                f"<li>trial {g.trial}: <b>failed</b>"
-                f'<ul class="trace">{detail}</ul></li>'
-            )
-        blocks.append(
-            f"<details><summary>{escape(c.task_id)} / {escape(c.condition)} "
-            f"— {c.passed}/{c.attempted or 0} passed</summary>"
-            f'<ul class="trace">{"".join(items)}</ul></details>'
-        )
-    return "\n".join(blocks) if blocks else "<p>Every cell passed every trial. Nothing to explain.</p>"
+        counts = f"{ps[0]}/{k}" if len(ps) == 1 else f"{ps[-1]}–{ps[0]}/{k}"
+        items.append(f'<span class="legend-item"><span class="swatch heat-{band}"></span>{counts}</span>')
+    return f'<div class="legend"><span class="sr-only">Legend, trials passed per cell:</span>{"".join(items)}</div>'
 
 
-def _grader_section(grader_scores) -> str:
-    if not grader_scores:
-        return ""
-    from bench.confidence import false_success_band
+def _heat_cell(c: dict) -> str:
+    where = f"{c['task']} on {c['variant']}"
+    if not c["planned"]:
+        return (f'<button class="heat heat-0" type="button" data-cell="{esc(c["id"])}" disabled '
+                f'aria-label="{esc(where)}: not run">—</button>')
+    label = f"{where}: {c['passed']} of {c['planned']} passed"
+    if c["skipped"]:
+        label += f", {c['skipped']} skipped"
+    return (f'<button class="heat heat-{heat_level(c["passed"], c["planned"])}" type="button" '
+            f'data-cell="{esc(c["id"])}" aria-pressed="false" aria-label="{esc(label)}">'
+            f'{c["passed"]}/{c["planned"]}</button>')
 
-    rows = []
-    for name, s in grader_scores.items():
-        kind = "bad" if s.false_success else "ok"
-        b = false_success_band(s)
-        rows.append(
-            f"<tr><td class=mono>{escape(name)}</td>"
-            f"<td>{s.agree}/{s.total}</td>"
-            f'<td><span class="badge {kind}">{s.false_success}/{s.total} ({s.false_success_rate:.0%})</span></td>'
-            f"<td class=mono>[{b.lower:.0%}&ndash;{b.upper:.0%}]</td>"
-            f"<td>{s.false_failure}/{s.total}</td></tr>"
-        )
+
+def _total(x: dict) -> str:
+    return f'<td><span class="heat-total">{x["passed"]}/{x["planned"]}</span></td>'
+
+
+def _matrix(view: dict) -> str:
+    head = "".join(f'<th class="label" scope="col" title="{esc(v["description"])}">{esc(v["name"])}</th>'
+                   for v in view["variants"])
+    rows = "".join(
+        f'<tr><th class="task" scope="row">{esc(r["task"])}</th>'
+        + "".join(f"<td>{_heat_cell(c)}</td>" for c in r["cells"])
+        + _total(r) + "</tr>"
+        for r in view["rows"]
+    )
+    foot = "".join(_total(v) for v in view["variant_totals"]) + _total(view["totals"])
     return (
-        "<h2>Cheaper judges, scored against SQL truth</h2>"
-        "<p class=sub>How often a DOM scrape or screenshot judge would have certified "
-        "the agent as done when the database says it wasn't. False-success is the "
-        "dangerous one: it silently inflates agent scores everywhere SQL isn't available. "
-        "The 95% CI is a Wilson band &mdash; a 0/70 is &ldquo;0, give or take&rdquo;, not proven perfect.</p>"
-        "<table><thead><tr><th>grader</th><th>agree</th><th>false-success</th>"
-        "<th>95% CI</th><th>false-failure</th></tr></thead><tbody>"
-        + "\n".join(rows) + "</tbody></table>"
+        '<div class="card" data-enter>'
+        '<div class="card-head"><div><h2>Robustness matrix</h2>'
+        '<p class="muted">Worst rows first. Select a cell for its checks and trace.</p></div>'
+        f'{_legend(view["trials_per_cell"])}</div>'
+        '<div class="card-body matrix-scroll"><table class="matrix">'
+        f'<thead><tr><th class="label" scope="col">Task</th>{head}<th class="label" scope="col">Pass</th></tr></thead>'
+        f"<tbody data-enter-rows>{rows}</tbody>"
+        f'<tfoot><tr><th class="label" scope="row">Total</th>{foot}</tr></tfoot>'
+        "</table></div></div>"
     )
 
 
-def render_report(
-    summary: RunSummary,
+# ------------------------------------------------------------------ drawer
+
+
+def render_timeline(steps: list[dict]) -> str:
+    """The <ol class="timeline"> for one trial's steps (tones come from the run view)."""
+    items = []
+    for s in steps:
+        tone = s.get("tone", "ok")
+        target, label = s.get("target", ""), s.get("label")
+        action = f"{s['action']} “{label}”" if label else f"{s['action']} {target}".strip()
+        meta = s.get("url", "") + (f" · {target}" if label else "")
+        lines = [f'<p class="step-action">{esc(action)}</p>', f'<p class="step-meta">{esc(meta)}</p>']
+        if "value" in s:
+            lines.append(f'<p class="step-meta">typed “{esc(s["value"])}”</p>')
+        if s.get("error"):
+            lines.append(f'<p class="step-error">{esc(s["error"])}</p>')
+        if tone == "fail":
+            lines.append('<span class="sr-only">the failed trial ended on this step</span>')
+        cls = "step" if tone == "ok" else f"step step-{tone}"
+        items.append(f'<li class="{cls}"><span class="step-dot"></span><div>{"".join(lines)}</div></li>')
+    return f'<ol class="timeline">{"".join(items)}</ol>'
+
+
+_TRIAL_CHIP = {"passed": "pass", "failed": "fail", "skipped": "warn"}
+
+
+def _checks(trial: dict) -> str:
+    if not trial["checks"]:
+        why = "skipped: infra never let the agent run" if trial["status"] == "skipped" else "no grade recorded"
+        return f'<p class="muted">No checks ran ({why}).</p>'
+    items = []
+    for c in trial["checks"]:
+        if c["passed"]:
+            items.append(f'<li class="check check-pass">{icon("check", "passed")}'
+                         f'<span class="check-name">{esc(c["name"])}</span></li>')
+        else:
+            items.append(f'<li class="check check-fail">{icon("x", "failed")}'
+                         f'<span class="check-name">{esc(c["name"])}</span>'
+                         f'<span class="check-detail">{esc(c["detail"])}</span></li>')
+    return f'<ul class="checks">{"".join(items)}</ul>'
+
+
+def _panel(cell: dict) -> str:
+    """One <template> per cell; motion.js clones it into the drawer body."""
+    where = " · ".join(x for x in (cell["variant"], cell["description"],
+                                   f'{cell["passed"]}/{cell["planned"]} passed') if x)
+    head = f'<div><p class="mono">{esc(cell["task"])}</p><p class="muted">{esc(where)}</p></div>'
+    trials = cell["trials"]
+    if not trials:
+        return (f'<template id="panel-{esc(cell["id"])}">{head}'
+                '<p class="muted">No trials ran in this cell.</p></template>')
+    chips = " ".join(chip(_TRIAL_CHIP.get(t["status"], "neutral"), f"t{t['trial']} {t['status']}")
+                     for t in trials)
+    focus = next((t for t in trials if t["status"] == "failed"), trials[-1])
+    trace = render_timeline(focus["steps"]) if focus["steps"] else '<p class="muted">No steps recorded.</p>'
+    if focus["final"]:
+        trace += f'<p class="step-meta">final message: “{esc(focus["final"])}”</p>'
+    replay = (f'<a class="btn" href="{esc(focus["replay"])}" target="_blank" rel="noopener">'
+              f'{icon("play")}Open replay</a>' if focus.get("replay")
+              else '<div class="replay-empty">replay not recorded</div>')
+    return (
+        f'<template id="panel-{esc(cell["id"])}">{head}<div>{chips}</div>'
+        f'<section><h3 class="label">Checks · trial t{focus["trial"]}</h3>{_checks(focus)}</section>'
+        f'<section><h3 class="label">Trace</h3>{trace}</section>'
+        f'<section><h3 class="label">Replay</h3>{replay}</section></template>'
+    )
+
+
+def _drawer(view: dict) -> str:
+    return (
+        '<div class="drawer-host" data-drawer-host>'
+        f'<div class="drawer-main">{_matrix(view)}</div>'
+        '<aside class="drawer card" data-drawer hidden inert aria-label="Cell details">'
+        '<div class="drawer-panel"><div class="drawer-head"><span class="label">Failure detail</span>'
+        f'<button class="btn btn-icon" type="button" data-drawer-close aria-label="Close drawer">{icon("x")}</button></div>'
+        '<div class="drawer-body" data-drawer-body aria-live="polite"></div></div></aside>'
+        + "".join(_panel(view["cells"][c["id"]]) for r in view["rows"] for c in r["cells"])
+        + "</div>"
+    )
+
+
+# ------------------------------------------------------------------ public API
+
+
+def render_summary(view: dict) -> str:
+    """The shared partial: stat cards + robustness matrix + failure drawer (no <html>)."""
+    if not view["rows"]:
+        return (f'<div class="card empty" data-enter><span class="empty-icon">{icon("grid")}</span>'
+                '<p class="empty-title">No trial results</p>'
+                '<p class="empty-text">This run recorded no trials, so there is nothing to grade.</p></div>')
+    return _stats(view) + _drawer(view)
+
+
+def _status(t: dict) -> str:
+    if not t["planned"]:
+        status = chip("neutral", "no trials")
+    elif t["passed"] == t["planned"]:
+        status = chip("pass", f"all {t['planned']} passed")
+    else:
+        failed = t["attempted"] - t["passed"]
+        status = chip("fail", f"{failed} failed" if failed else "incomplete")
+    return status + (" " + chip("warn", f"{t['skipped']} skipped") if t["skipped"] else "")
+
+
+def render_report(view: "dict | RunSummary", *, title: Optional[str] = None,
+                  subtitle: Optional[str] = None) -> str:
+    """
+    The full self-contained page (tokens.css + motion.js inlined, no external
+    requests). `view` is a run view; a RunSummary is also accepted so the existing
+    `bench.eval.build_run_payload` call keeps working (its agent name is unknown).
+    """
+    if not isinstance(view, dict):
+        view = run_view(trials_from_summary(view), agent="")
+    agent = view["agent"] or _UNNAMED
+    shape = (f'{_plural(len(view["tasks"]), "task")} × {_plural(len(view["variants"]), "variant")} × '
+             f'{_plural(view["trials_per_cell"], "trial")} · graded by reading the shop database')
+    body = (
+        '<header class="topbar"><nav class="crumbs" aria-label="Breadcrumb"><span>Runs</span>'
+        f'{icon("chevron")}<span aria-current="page">{esc(agent)}</span></nav>'
+        f'<div>{_status(view["totals"])}</div></header>'
+        '<main class="main">'
+        f'<div data-enter><h1>{esc(agent)} · full matrix</h1><p class="muted">{esc(shape)}</p>'
+        + (f'<p class="muted">{esc(subtitle)}</p>' if subtitle else "")
+        + f"</div>{render_summary(view)}</main>"
+    )
+    return document(title or f"{agent} · full matrix · Assay", body, assets="inline")
+
+
+def write_report(
+    summary,
+    path: str | Path,
     *,
-    title: str = "Assay — robustness report",
-    subtitle: str = "",
-    grader_scores=None,
-) -> str:
-    s = summary
-    cards = [
-        ("passed / planned", f"{s.passed}/{s.planned}", _pct(s.passed_over_planned)),
-        ("passed / attempted", f"{s.passed}/{s.attempted}", _pct(s.passed_over_attempted)),
-        ("reliable cells", f"{len(s.reliable_cells)}/{len(s.cells)}", "pass^k"),
-        ("skipped (infra)", str(s.skipped), "not counted as fail"),
-    ]
-    card_html = "".join(
-        f'<div class=card><div class=n>{escape(v)}</div>'
-        f'<div class=l>{escape(l)}</div><div class=l>{escape(sub)}</div></div>'
-        for l, v, sub in cards
-    )
-    return f"""<!doctype html>
-<html lang=en><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width, initial-scale=1">
-<title>{escape(title)}</title><style>{_CSS}</style></head>
-<body>
-<h1>{escape(title)}</h1>
-<p class=sub>{escape(subtitle) if subtitle else 'Grade by database, not by screenshot. Worst cells first.'}</p>
-<div class=cards>{card_html}</div>
-
-<h2>Matrix — worst cells first</h2>
-<table><thead><tr><th>task</th><th>condition</th><th>pass</th><th>rate</th>
-<th>skip</th><th>verdict</th></tr></thead>
-<tbody>
-{_matrix_rows(s.cells)}
-</tbody></table>
-
-<h2>Why the failures failed — the ground-truth trace</h2>
-<p class=sub>Each failed trial, with the exact named checks the database used to catch it.</p>
-{_failure_traces(s.cells)}
-
-{_grader_section(grader_scores)}
-
-<footer>Generated by <span class=mono>bench/report.py</span>. SQL is the truth;
-every verdict above is a query against the shop's own SQLite, not a guess about a page.</footer>
-</body></html>"""
-
-
-def write_report(summary: RunSummary, path: str | Path, **kw) -> Path:
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    agent: Optional[str] = None,
+    cost_usd: Optional[float] = None,
+    baseline_pass_rate: Optional[float] = None,
+) -> Path:
+    """Render an in-memory RunSummary to `path`. Cost and baseline only when actually known."""
+    view = run_view(trials_from_summary(summary), agent=agent or "",
+                    cost_usd=cost_usd, baseline_pass_rate=baseline_pass_rate)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_report(summary, **kw), encoding="utf-8")
+    path.write_text(render_report(view, title=title, subtitle=subtitle), encoding="utf-8")
     return path
 
 
 # ----------------------------------------------------------------------- CLI
-# Generate a report from a real run: the hardened agent across the fault axis
-# (so the matrix has honest passes AND failures), with the v2 grader-comparison
-# table riding along. Writes a single self-contained file under runs/ (gitignored).
+# Re-render a report from saved run results (the <report>.trace.jsonl the eval
+# writes), e.g. to add a cost or baseline after the fact. No run happens here.
 
 
-def main() -> int:
-    import asyncio
-    import tempfile
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m bench.report",
+                                description="Render the HTML report from a saved <run>.trace.jsonl.")
+    p.add_argument("trace", type=Path, help="per-trial results written by `bench eval --report`")
+    p.add_argument("-o", "--out", type=Path, default=None,
+                   help="output HTML (default: next to the trace, <run>.html)")
+    p.add_argument("--agent", required=True, help="agent name shown in the header")
+    p.add_argument("--cost-usd", type=float, default=None,
+                   help="metered API spend for the run in USD (omit when not metered)")
+    p.add_argument("--baseline-pass-rate", type=float, default=None,
+                   help="baseline pass rate as a fraction 0..1, for the delta (omit when none)")
+    args = p.parse_args(argv)
+    if args.baseline_pass_rate is not None and not 0 <= args.baseline_pass_rate <= 1:
+        p.error("--baseline-pass-rate is a fraction between 0 and 1")
+    if args.cost_usd is not None and args.cost_usd < 0:
+        p.error("--cost-usd cannot be negative")
 
-    from bench.gradecompare import DEFAULT_RUNS, default_graders, run_comparison
-    from bench.graders import false_success_rate
-    from bench.hardened import hardened_recovery_run_fn
-    from bench.run import fault_conditions, run_matrix, seven_conditions
-    from bench.tasks import BUY_BLUE_SHIRT, BUY_SOCKS_X3, BUY_TOTE_AND_MUG
-
-    purchase = (BUY_BLUE_SHIRT, BUY_SOCKS_X3, BUY_TOTE_AND_MUG)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        summary, _ = asyncio.run(
-            run_matrix(purchase, fault_conditions(), trials=1,
-                       root=f"{tmp}/m", run_fn=hardened_recovery_run_fn())
-        )
-        graders, _live = default_graders()
-        cells = run_comparison(DEFAULT_RUNS, seven_conditions(), graders, root=f"{tmp}/g")
-        scores = false_success_rate([list(c.verdicts) for c in cells])
-
-    out = write_report(
-        summary,
-        "runs/report.html",
-        title="Assay — robustness report",
-        subtitle="Hardened agent across the fault axis · cheap graders scored against SQL truth.",
-        grader_scores=scores,
-    )
+    name = args.trace.name
+    stem = name.removesuffix(".trace.jsonl") if name.endswith(".trace.jsonl") else args.trace.stem
+    out = args.out or args.trace.with_name(stem + ".html")
+    view = run_view(load_trials(args.trace), agent=args.agent,
+                    cost_usd=args.cost_usd, baseline_pass_rate=args.baseline_pass_rate)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_report(view), encoding="utf-8")
     print(f"wrote {out}  ({out.stat().st_size} bytes)")
     return 0
 

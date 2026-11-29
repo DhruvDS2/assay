@@ -24,7 +24,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "run": ("bench.run", "run the oracle across the task × condition × trial matrix"),
     "gradecompare": ("bench.gradecompare", "score cheap graders (DOM/receipt/screenshot) vs SQL truth"),
     "hardened": ("bench.hardened", "naive vs hardened recovery under faults"),
-    "report": ("bench.report", "write the static HTML robustness report to runs/"),
+    "report": ("bench.report", "render the HTML report from a saved <run>.trace.jsonl"),
     "customer": ("bench.customer", "calibrate the customer-config layer worked example"),
 }
 
