@@ -2,8 +2,9 @@
 C3 — multi-tenancy, auth, and the dashboard: the control plane that turns the eval
 harness into a hosted service many customers can log into.
 
-This is the first thin end-to-end slice: a tenant authenticates, owns their eval runs
-(strongly isolated), and views them on a served dashboard that reuses the B1 report.
+A tenant authenticates, owns their eval runs (strongly isolated), and views them on a
+served dashboard built from the design system (DESIGN.md: design/tokens.css,
+design/motion.js, bench.ui, bench.view).
 
 Design decisions (chosen with the user, 2026-10-17):
   * **One SQLite DB per tenant** — `<root>/tenants/<slug>/runs.db`, matching the repo's
@@ -14,26 +15,33 @@ Design decisions (chosen with the user, 2026-10-17):
     push runs (fits C1's eval CLI / Action), and a session-cookie login for humans on the
     dashboard (reuses app/'s SessionMiddleware). API keys are high-entropy, so we store a
     plain SHA-256 for O(1) lookup; passwords use app.db's salted PBKDF2.
-  * **Server-rendered, no JavaScript** — same contract as the shop and the B1 report: the
-    page is exactly what the server sent. HTML is built with f-strings + html.escape.
+  * **Server-rendered** — every page is complete HTML from the server; motion.js only
+    animates it (enter, count-up, the matrix drawer), so nothing depends on JS.
 
-Reuses app.db (connect/hash_password/verify_password) and, at the edges, bench.report.
+A pushed run carries its per-trial records (`trial_records`, the bench.view input).
+The run page renders them through bench.view.run_view and the report's shared partials,
+so the dashboard and the report show the same matrix. Runs pushed before records
+existed keep their headline numbers and stored report.
 """
 
 from __future__ import annotations
 
 import hashlib
-import html
+import json
 import secrets
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.db import connect, hash_password, verify_password
+from bench import report as report_ui   # render_summary / render_timeline: read at call time
+from bench import ui
+from bench.view import run_view
 
 CONTROL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
@@ -49,16 +57,28 @@ CREATE TABLE IF NOT EXISTS tenants (
 
 RUNS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
-  id          INTEGER PRIMARY KEY,
-  agent       TEXT NOT NULL,
-  conditions  TEXT NOT NULL,
-  trials      INTEGER NOT NULL,
-  planned     INTEGER NOT NULL,
-  passed      INTEGER NOT NULL,
-  report_html TEXT NOT NULL DEFAULT '',
-  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  id            INTEGER PRIMARY KEY,
+  agent         TEXT NOT NULL,
+  conditions    TEXT NOT NULL,
+  trials        INTEGER NOT NULL,
+  planned       INTEGER NOT NULL,
+  passed        INTEGER NOT NULL,
+  report_html   TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  attempted     INTEGER,
+  trial_records TEXT,
+  cost_usd      REAL,
+  gate_passed   INTEGER
 );
 """
+
+# Columns added after the first release, ALTERed onto runs DBs created before them.
+# NULL means unknown (the run predates structured results), never a guess.
+_ADDED_RUN_COLUMNS = {"attempted": "INTEGER", "trial_records": "TEXT",
+                      "cost_usd": "REAL", "gate_passed": "INTEGER"}
+
+_RUN_COLUMNS = ("id, agent, conditions, trials, planned, passed, created_at, attempted, "
+                "cost_usd, gate_passed, trial_records IS NOT NULL AS has_results")
 
 
 @dataclass(frozen=True)
@@ -78,10 +98,14 @@ class Run:
     planned: int
     passed: int
     created_at: str
+    attempted: Optional[int] = None
+    cost_usd: Optional[float] = None
+    gate_passed: Optional[bool] = None
+    has_results: bool = False          # per-trial records were pushed with it
 
     @property
-    def pass_rate(self) -> float:
-        return self.passed / self.planned if self.planned else 0.0
+    def pass_rate(self) -> Optional[float]:
+        return self.passed / self.planned if self.planned else None
 
 
 def _api_key_hash(key: str) -> str:
@@ -92,6 +116,13 @@ def _api_key_hash(key: str) -> str:
 
 def _row_to_tenant(row) -> Tenant:
     return Tenant(id=row["id"], slug=row["slug"], name=row["name"], email=row["email"])
+
+
+def _row_to_run(r) -> Run:
+    gate = r["gate_passed"]
+    return Run(r["id"], r["agent"], r["conditions"], r["trials"], r["planned"], r["passed"],
+               r["created_at"], r["attempted"], r["cost_usd"],
+               None if gate is None else bool(gate), bool(r["has_results"]))
 
 
 class TenantStore:
@@ -172,6 +203,13 @@ class TenantStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = connect(path)
         conn.executescript(RUNS_SCHEMA)
+        have = {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}
+        for col, typ in _ADDED_RUN_COLUMNS.items():
+            if col not in have:
+                try:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
+                except sqlite3.OperationalError:   # a concurrent request added it first
+                    pass
         conn.commit()
         return conn
 
@@ -185,13 +223,30 @@ class TenantStore:
         planned: int,
         passed: int,
         report_html: str = "",
+        trial_records: Optional[list[dict]] = None,
+        cost_usd: Optional[float] = None,
+        gate_passed: Optional[bool] = None,
     ) -> int:
+        """Store one run. With trial_records, they must agree with passed/planned (the
+        list and the run page read the same truth) and attempted is taken from them;
+        malformed records raise KeyError/TypeError/ValueError."""
+        attempted = None
+        if trial_records is not None:
+            totals = run_view(trial_records, agent=agent)["totals"]
+            if (totals["passed"], totals["planned"]) != (int(passed), int(planned)):
+                raise ValueError(f"trial_records say {totals['passed']}/{totals['planned']} "
+                                 f"passed, payload says {passed}/{planned}")
+            attempted = totals["attempted"]
         conn = self._runs(tenant.slug)
         try:
             cur = conn.execute(
-                "INSERT INTO runs (agent, conditions, trials, planned, passed, report_html) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (agent, conditions, int(trials), int(planned), int(passed), report_html),
+                "INSERT INTO runs (agent, conditions, trials, planned, passed, report_html, "
+                "attempted, trial_records, cost_usd, gate_passed) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (agent, conditions, int(trials), int(planned), int(passed), report_html,
+                 attempted, None if trial_records is None else json.dumps(trial_records),
+                 None if cost_usd is None else float(cost_usd),
+                 None if gate_passed is None else int(gate_passed)),
             )
             conn.commit()
             return cur.lastrowid
@@ -202,79 +257,329 @@ class TenantStore:
         conn = self._runs(tenant.slug)
         try:
             rows = conn.execute(
-                "SELECT id, agent, conditions, trials, planned, passed, created_at "
-                "FROM runs ORDER BY id DESC"      # newest-first; id, not clock (B1 lesson)
+                f"SELECT {_RUN_COLUMNS} FROM runs ORDER BY id DESC"   # newest-first; id, not clock (B1 lesson)
             ).fetchall()
         finally:
             conn.close()
-        return [
-            Run(r["id"], r["agent"], r["conditions"], r["trials"], r["planned"],
-                r["passed"], r["created_at"])
-            for r in rows
-        ]
+        return [_row_to_run(r) for r in rows]
 
     def get_run(self, tenant: Tenant, run_id: int) -> Optional[tuple[Run, str]]:
         """A (Run, report_html) pair, or None — looked up in THIS tenant's DB only, so a
         tenant can never fetch another's run even by guessing the id."""
         conn = self._runs(tenant.slug)
         try:
-            r = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            r = conn.execute(f"SELECT {_RUN_COLUMNS}, report_html FROM runs WHERE id = ?",
+                             (run_id,)).fetchone()
         finally:
             conn.close()
-        if not r:
-            return None
-        run = Run(r["id"], r["agent"], r["conditions"], r["trials"], r["planned"],
-                  r["passed"], r["created_at"])
-        return run, r["report_html"]
+        return (_row_to_run(r), r["report_html"]) if r else None
+
+    def trial_records(self, tenant: Tenant, run_id: int) -> Optional[list[dict]]:
+        """The run's per-trial records (this tenant's DB only); None when the run doesn't
+        exist or predates structured results."""
+        conn = self._runs(tenant.slug)
+        try:
+            r = conn.execute("SELECT trial_records FROM runs WHERE id = ?", (run_id,)).fetchone()
+        finally:
+            conn.close()
+        return json.loads(r["trial_records"]) if r and r["trial_records"] is not None else None
 
 
-# ----------------------------------------------------------------- HTML (no JS)
+# ----------------------------------------------------------------- HTML
+
+esc = ui.esc
+DASH = "—"   # an unknown value, never a placeholder number
+
+# Layout the design system has no class for yet (a centered auth page, a row of
+# actions, a vertical stack, a shrinkable grid column). Token values only.
+_ROW = "display:flex;align-items:center;gap:var(--s-2);flex-wrap:wrap"
+_STACK = "display:flex;flex-direction:column;gap:var(--s-2)"
+_STACK_LG = "display:flex;flex-direction:column;gap:var(--s-4)"
+
+# (key, label, icon). Only Runs and Matrix have pages; the rest render disabled.
+_NAV = (("runs", "Runs", "runs"), ("matrix", "Matrix", "grid"), ("review", "Review queue", "inbox"),
+        ("agents", "Agents", "agent"), ("keys", "API keys", "key"), ("settings", "Settings", "gear"))
+_TABS = (("summary", "Summary"), ("cases", "Cases"), ("trace", "Trace"), ("cost", "Cost"))
+_STATUS_CHIP = {"passed": "pass", "failed": "fail", "skipped": "warn"}
+
+
+def _logo() -> str:
+    return ui.icon("logo").replace('class="icon"', 'class="icon brand-mark"', 1)
 
 
 def _page(title: str, body: str) -> str:
+    return ui.document(f"{title} · Assay", body, assets="linked")
+
+
+def _when(created_at: str) -> str:
+    """SQLite datetime('now') is UTC 'YYYY-MM-DD HH:MM:SS'."""
+    iso = created_at.replace(" ", "T") + "Z"
+    return f'<time datetime="{esc(iso)}">{esc(created_at[:16])}</time>'
+
+
+def _pct(rate: Optional[float]) -> str:
+    return DASH if rate is None else f"{rate * 100:.1f}%"
+
+
+def _delta(rate: Optional[float], prev: Optional[float]) -> str:
+    if rate is None or prev is None:
+        return DASH
+    pts = round((rate - prev) * 100, 1)
+    if pts == 0:
+        return '<span class="muted">0.0 pts</span>'
+    cls, sign = ("delta-up", "+") if pts > 0 else ("delta-down", "−")
+    return f'<span class="{cls}">{sign}{abs(pts):.1f} pts</span>'
+
+
+def _usd(x: Optional[float], places: int = 2) -> str:
+    return DASH if x is None else f"${x:,.{places}f}"
+
+
+def _gate_chip(gate: Optional[bool]) -> str:
+    if gate is None:
+        return f'<span class="muted">{DASH}</span>'
+    return ui.chip("pass", "gate passed") if gate else ui.chip("fail", "gate failed")
+
+
+def _empty(title: str, text: str, *, icon: str = "", action: str = "") -> str:
+    mark = f'<span class="empty-icon">{ui.icon(icon)}</span>' if icon else ""
+    return (f'<div class="card" data-enter><div class="empty">{mark}'
+            f'<p class="empty-title">{esc(title)}</p><p class="empty-text">{text}</p>{action}</div></div>')
+
+
+def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[str, str]],
+           main: str, active: str = "runs", actions: str = "") -> str:
+    """Sidebar + top bar around `main`. crumbs: (label, href); the last is the current page.
+    Matrix links to the latest run with structured results; pages that don't exist yet
+    are disabled, and only Runs carries a count (the only real one)."""
+    latest = next((r for r in runs if r.has_results), None)
+    hrefs = {"runs": "/", "matrix": f"/runs/{latest.id}?tab=summary" if latest else None}
+    items = []
+    for key, label, icon in _NAV:
+        inner = ui.icon(icon) + esc(label)
+        if key == "runs" and runs:
+            inner += f'<span class="chip count mono">{len(runs)}</span>'
+        href = hrefs.get(key)
+        if href is None:
+            items.append(f'<a class="nav-item" role="link" aria-disabled="true">{inner}</a>')
+        else:
+            current = ' aria-current="page"' if key == active else ""
+            items.append(f'<a class="nav-item" href="{esc(href)}"{current}>{inner}</a>')
+
+    trail = []
+    for i, (label, href) in enumerate(crumbs):
+        if i:
+            trail.append(ui.icon("chevron"))
+        trail.append(f'<a href="{esc(href)}">{esc(label)}</a>' if i < len(crumbs) - 1
+                     else f'<span aria-current="page">{esc(label)}</span>')
+
+    body = (
+        '<div class="shell">'
+        '<nav class="sidebar" aria-label="Main">'
+        f'<a class="brand" href="/">{_logo()}<span>Assay</span><span class="label">{esc(tenant.slug)}</span></a>'
+        + "".join(items) +
+        '<p class="sidebar-foot">Runs on Solari sandboxes · DB-graded</p></nav>'
+        '<div style="min-width:0">'
+        f'<header class="topbar"><nav class="crumbs" aria-label="Breadcrumb">{"".join(trail)}</nav>'
+        f'<div style="{_ROW}">{actions}'
+        '<form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form>'
+        '</div></header>'
+        f'<main class="main">{main}</main></div></div>'
+    )
+    return _page(title, body)
+
+
+def _heading(title: str, sub: str) -> str:
+    return f'<header data-enter style="{_STACK}"><h1>{esc(title)}</h1><p class="muted">{sub}</p></header>'
+
+
+# -- login
+
+
+def _login_html(error: str = "", email: str = "") -> str:
+    invalid = ' aria-invalid="true" aria-describedby="login-error"' if error else ""
+    err = (f'<p class="form-error" id="login-error" role="alert">{ui.icon("alert")}{esc(error)}</p>'
+           if error else "")
+    body = (
+        '<main style="min-height:100vh;display:grid;place-items:center;padding:var(--s-4)">'
+        '<form class="card" method="post" action="/login" data-enter '
+        'style="width:100%;max-width:var(--drawer-w)">'
+        f'<div class="card-body" style="{_STACK_LG}">'
+        f'<span class="brand">{_logo()}<span>Assay</span></span>'
+        f'<div style="{_STACK}"><h1>Sign in</h1>'
+        '<p class="muted">View your eval runs, each graded by SQL against its own database.</p></div>'
+        '<div class="field"><label for="email">Email</label>'
+        f'<input class="input" id="email" name="email" type="email" autocomplete="username" '
+        f'required value="{esc(email)}"{invalid}></div>'
+        '<div class="field"><label for="password">Password</label>'
+        '<input class="input" id="password" name="password" type="password" '
+        f'autocomplete="current-password" required{invalid}>{err}</div>'
+        '<button class="btn btn-primary" type="submit">Sign in</button>'
+        '</div></form></main>'
+    )
+    return _page("Sign in", body)
+
+
+# -- runs list
+
+
+def _runs_html(tenant: Tenant, runs: list[Run]) -> str:
+    heading = _heading("Runs", f"{esc(tenant.name)} · every run graded by SQL against its own database. "
+                               "Newest first; Δ compares each run with the one before it.")
+    if not runs:
+        table = _empty(
+            "No runs yet",
+            "Push one from CI with <code>python -m bench eval --push-url &lt;this dashboard&gt; "
+            "--push-key &lt;your API key&gt;</code>, or set <code>push-url</code> on the GitHub Action.",
+            icon="runs")
+    else:
+        rows = []
+        for i, r in enumerate(runs):
+            prev = runs[i + 1] if i + 1 < len(runs) else None   # newest first
+            skipped = r.planned - r.attempted if r.attempted is not None else 0
+            status = _gate_chip(r.gate_passed)
+            if skipped > 0:
+                status += " " + ui.chip("warn", f"{skipped} skipped")
+            rows.append(
+                '<tr class="is-link">'
+                f'<td><a class="mono" href="/runs/{r.id}">#{r.id}</a></td>'
+                f'<td class="mono muted">{_when(r.created_at)}</td>'
+                f'<td class="mono">{esc(r.agent)}</td>'
+                f'<td class="muted">{esc(r.conditions)}</td>'
+                f'<td class="num">{_pct(r.pass_rate)}</td>'
+                f'<td class="num">{_delta(r.pass_rate, prev.pass_rate if prev else None)}</td>'
+                f'<td class="num">{DASH if r.attempted is None else r.attempted}/{r.planned}</td>'
+                f'<td class="num">{_usd(r.cost_usd)}</td>'
+                f'<td>{status}</td></tr>'
+            )
+        table = (
+            '<div class="card" data-enter><div class="matrix-scroll"><table class="table">'
+            '<thead><tr><th>Run</th><th>Date (UTC)</th><th>Agent</th><th>Conditions</th>'
+            '<th class="num">Pass rate</th><th class="num">Δ prev</th>'
+            '<th class="num">Cases</th><th class="num">Cost</th><th>Status</th></tr></thead>'
+            f'<tbody data-enter-rows>{"".join(rows)}</tbody></table></div></div>'
+        )
+    return _shell(tenant, runs, title="Runs", crumbs=[("Runs", "/")], main=heading + table)
+
+
+# -- run detail
+
+
+def _trial_rows(view: dict):
+    """Every trial in the view, worst task first, then variant and trial order."""
+    for row in view["rows"]:
+        for c in row["cells"]:
+            cell = view["cells"][c["id"]]
+            for t in cell["trials"]:
+                yield cell, t
+
+
+def _anchor(cell: dict, trial: dict) -> str:
+    return f"trace-{cell['id']}-t{trial['trial']}"
+
+
+def _cases_tab(run: Run, view: dict) -> str:
+    rows = []
+    for cell, t in _trial_rows(view):
+        failing = [c["name"] for c in t["checks"] if not c["passed"]]
+        rows.append(
+            '<tr class="is-link">'
+            f'<td><a class="mono" href="/runs/{run.id}?tab=trace#{esc(_anchor(cell, t))}">{esc(cell["task"])}</a></td>'
+            f'<td class="mono muted">{esc(cell["variant"])}</td>'
+            f'<td class="num">{t["trial"]}</td>'
+            f'<td>{ui.chip(_STATUS_CHIP.get(t["status"], "neutral"), t["status"])}</td>'
+            f'<td class="mono">{esc(", ".join(failing)) if failing else DASH}</td></tr>'
+        )
     return (
-        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-        f"<title>{html.escape(title)}</title>"
-        "<style>body{font:15px/1.5 system-ui,sans-serif;max-width:860px;margin:2rem auto;"
-        "padding:0 1rem;color:#1a1a1a}h1{font-size:1.4rem}table{border-collapse:collapse;"
-        "width:100%}th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #eee}"
-        "a{color:#0b5fff;text-decoration:none}a:hover{text-decoration:underline}"
-        ".err{color:#b00020}.muted{color:#666}.pill{font-weight:600}</style></head>"
-        f"<body>{body}</body></html>"
+        '<div class="card" data-enter>'
+        f'<div class="card-head"><h2>Cases</h2><span class="muted mono">{len(rows)} trials</span></div>'
+        '<div class="matrix-scroll"><table class="table"><thead><tr><th>Task</th><th>Variant</th>'
+        '<th class="num">Trial</th><th>Status</th><th>Failing checks</th></tr></thead>'
+        f'<tbody data-enter-rows>{"".join(rows)}</tbody></table></div></div>'
     )
 
 
-def _login_html(error: str = "") -> str:
-    err = f"<p class='err'>{html.escape(error)}</p>" if error else ""
-    return _page("Assay — sign in", (
-        "<h1>Assay</h1><p class='muted'>Sign in to view your eval runs.</p>" + err +
-        "<form method='post' action='/login'>"
-        "<p><label>Email<br><input name='email' type='email' required></label></p>"
-        "<p><label>Password<br><input name='password' type='password' required></label></p>"
-        "<p><button type='submit'>Sign in</button></p></form>"
-    ))
-
-
-def _dashboard_html(tenant: Tenant, runs: list[Run]) -> str:
-    if runs:
-        rows = "".join(
-            f"<tr><td><a href='/runs/{r.id}'>#{r.id}</a></td>"
-            f"<td>{html.escape(r.agent)}</td><td>{html.escape(r.conditions)}</td>"
-            f"<td class='pill'>{r.passed}/{r.planned}</td>"
-            f"<td class='muted'>{html.escape(r.created_at)}</td></tr>"
-            for r in runs
+def _trace_tab(view: dict) -> str:
+    cards = []
+    for cell, t in _trial_rows(view):
+        steps = t["steps"]
+        timeline = (report_ui.render_timeline(steps) if steps
+                    else '<p class="muted">No steps recorded for this trial.</p>')
+        final = f'<p class="step-meta">final: {esc(t["final"])}</p>' if t["final"] else ""
+        cards.append(
+            f'<section class="card" id="{esc(_anchor(cell, t))}" data-enter>'
+            f'<div class="card-head"><h2 class="mono">{esc(cell["task"])}</h2>'
+            f'<div style="{_ROW}"><span class="muted mono">{esc(cell["variant"])} · trial {t["trial"]}</span>'
+            f'{ui.chip(_STATUS_CHIP.get(t["status"], "neutral"), t["status"])}</div></div>'
+            f'<div class="card-body" style="{_STACK_LG}">{timeline}{final}</div></section>'
         )
-        table = ("<table><thead><tr><th>Run</th><th>Agent</th><th>Conditions</th>"
-                 "<th>Passed</th><th>When</th></tr></thead><tbody>" + rows + "</tbody></table>")
-    else:
-        table = "<p class='muted'>No runs yet. Push one with your API key via <code>POST /api/runs</code>.</p>"
-    return _page(f"Assay — {tenant.name}", (
-        f"<h1>{html.escape(tenant.name)}</h1>"
-        "<form method='post' action='/logout' style='float:right'>"
-        "<button type='submit'>Sign out</button></form>"
-        "<p class='muted'>Your eval runs. Each is graded by SQL truth; click one for the full report.</p>"
-        + table
-    ))
+    return "".join(cards) or _empty("No trials", "This run has no trial records.", icon="runs")
+
+
+def _cost_tab(view: dict) -> str:
+    cost = view["cost"]
+    if cost is None:
+        return _empty("Cost not metered for this run",
+                      "The run was pushed without a cost, so there is no number to show.")
+    per_case = cost["per_case"]
+    return (
+        '<div class="stats">'
+        '<div class="card stat" data-enter><span class="label">Cost</span>'
+        f'<span class="stat-value"><span data-count="{cost["usd"]}" data-decimals="2">{cost["usd"]:.2f}</span>'
+        '<span class="stat-unit">USD</span></span>'
+        f'<span class="stat-sub"><span class="mono">{_usd(per_case, 4)}</span> per attempted case</span></div>'
+        '</div>'
+    )
+
+
+def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
+              records: Optional[list[dict]], tab: str) -> str:
+    gate = f"gate {DASH}" if run.gate_passed is None else _gate_chip(run.gate_passed)
+    sub = (f'<span class="mono">{esc(run.agent)}</span> · {esc(run.conditions)} · '
+           f'<span class="mono">{run.trials}</span> trial{"" if run.trials == 1 else "s"} per cell · '
+           f'{_when(run.created_at)} UTC · '
+           f'<span class="mono">{run.passed}/{run.planned}</span> passed · {gate}')
+    heading = _heading(f"Run #{run.id}", sub)
+    crumbs = [("Runs", "/"), (f"#{run.id}", f"/runs/{run.id}")]
+
+    if records is None:
+        link = (f'<a class="btn" href="/runs/{run.id}/report">Open stored report</a>'
+                if report_html else "")
+        note = ("Its stored report is still available." if report_html
+                else "No report was stored with it.")
+        main = heading + _empty(
+            "This run predates structured results",
+            f"It was pushed before runs carried per-trial records, so there is no matrix, case "
+            f"list or trace to show. {note}", icon="runs", action=link)
+        return _shell(tenant, runs, title=f"Run #{run.id}", crumbs=crumbs, main=main)
+
+    tab = tab if tab in dict(_TABS) else "summary"
+    idx = next(i for i, r in enumerate(runs) if r.id == run.id)
+    prev = runs[idx + 1] if idx + 1 < len(runs) else None   # newest first
+    view = run_view(records, agent=run.agent, cost_usd=run.cost_usd,
+                    baseline_pass_rate=prev.pass_rate if prev else None)
+    current = ' aria-current="page"'
+    tabs = '<nav class="tabs" aria-label="Run sections">' + "".join(
+        f'<a class="tab" href="/runs/{run.id}?tab={key}"{current if key == tab else ""}>{label}</a>'
+        for key, label in _TABS) + "</nav>"
+    content = {
+        "summary": lambda: report_ui.render_summary(view),
+        "cases": lambda: _cases_tab(run, view),
+        "trace": lambda: _trace_tab(view),
+        "cost": lambda: _cost_tab(view),
+    }[tab]()
+    latest = next((r for r in runs if r.has_results), None)
+    active = "matrix" if tab == "summary" and latest and latest.id == run.id else "runs"
+    actions = f'<a class="btn" href="/runs/{run.id}/report">Open report</a>' if report_html else ""
+    return _shell(tenant, runs, title=f"Run #{run.id}", crumbs=crumbs,
+                  main=heading + tabs + content, active=active, actions=actions)
+
+
+def _not_found_html(tenant: Tenant, runs: list[Run]) -> str:
+    main = _empty("No such run", "It doesn't exist in your workspace.", icon="runs",
+                  action='<a class="btn" href="/">Back to runs</a>')
+    return _shell(tenant, runs, title="Not found", crumbs=[("Runs", "/"), ("Not found", "")],
+                  main=main)
 
 
 # -------------------------------------------------------------------- the app
@@ -292,6 +597,14 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
     def health():
         return {"ok": True}
 
+    @app.get("/design/tokens.css")
+    def design_css():
+        return Response(ui.design_css(), media_type="text/css")
+
+    @app.get("/design/motion.js")
+    def design_js():
+        return Response(ui.design_js(), media_type="text/javascript")
+
     @app.get("/login", response_class=HTMLResponse)
     def login_form():
         return HTMLResponse(_login_html())
@@ -300,7 +613,7 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
     def login(request: Request, email: str = Form(...), password: str = Form(...)):
         tenant = store.tenant_by_login(email, password)
         if not tenant:
-            return HTMLResponse(_login_html("Wrong email or password."), status_code=401)
+            return HTMLResponse(_login_html("Wrong email or password.", email), status_code=401)
         request.session.clear()
         request.session["tenant_id"] = tenant.id
         return RedirectResponse("/", status_code=303)
@@ -315,24 +628,32 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         tenant = current_tenant(request)
         if not tenant:
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(_dashboard_html(tenant, store.list_runs(tenant)))
+        return HTMLResponse(_runs_html(tenant, store.list_runs(tenant)))
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
-    def run_report(request: Request, run_id: int):
+    def run_page(request: Request, run_id: int, tab: str = "summary"):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        runs = store.list_runs(tenant)
+        got = store.get_run(tenant, run_id)   # scoped to this tenant's DB only
+        if not got:
+            return HTMLResponse(_not_found_html(tenant, runs), status_code=404)
+        run, report = got
+        return HTMLResponse(_run_html(tenant, runs, run, report,
+                                      store.trial_records(tenant, run_id), tab))
+
+    @app.get("/runs/{run_id}/report", response_class=HTMLResponse)
+    def run_stored_report(request: Request, run_id: int):
+        """The self-contained report pushed with the run, as stored. Sandboxed: it is
+        pushed HTML, so it runs in its own origin, away from the dashboard session."""
         tenant = current_tenant(request)
         if not tenant:
             return RedirectResponse("/login", status_code=303)
         got = store.get_run(tenant, run_id)   # scoped to this tenant's DB only
-        if not got:
-            return HTMLResponse(_page("Not found", "<h1>404</h1><p>No such run.</p>"),
-                                status_code=404)
-        run, report = got
-        return HTMLResponse(report or _page(
-            f"Run #{run.id}",
-            f"<h1>Run #{run.id}</h1><p>{run.passed}/{run.planned} passed "
-            f"(agent {html.escape(run.agent)}, {html.escape(run.conditions)}).</p>"
-            "<p class='muted'>No stored report for this run.</p><p><a href='/'>&larr; back</a></p>",
-        ))
+        if not got or not got[1]:
+            return HTMLResponse(_not_found_html(tenant, store.list_runs(tenant)), status_code=404)
+        return HTMLResponse(got[1], headers={"Content-Security-Policy": "sandbox allow-scripts"})
 
     @app.post("/api/runs")
     async def api_record_run(request: Request):
@@ -344,6 +665,15 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         except Exception:
             return JSONResponse({"error": "body must be JSON"}, status_code=400)
         try:
+            if not isinstance(body, dict):
+                raise TypeError("body must be a JSON object")
+            records = body.get("trial_records")
+            if records is not None and not isinstance(records, list):
+                raise TypeError("trial_records must be a list")
+            cost = body.get("cost_usd")
+            gate = body.get("gate_passed")
+            if gate is not None and not isinstance(gate, bool):
+                raise TypeError("gate_passed must be a boolean")
             run_id = store.record_run(
                 tenant,
                 agent=str(body["agent"]),
@@ -352,6 +682,9 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
                 planned=int(body["planned"]),
                 passed=int(body["passed"]),
                 report_html=str(body.get("report_html", "")),
+                trial_records=records,
+                cost_usd=None if cost is None else float(cost),
+                gate_passed=gate,
             )
         except (KeyError, TypeError, ValueError) as e:
             return JSONResponse({"error": f"bad run payload: {e}"}, status_code=400)

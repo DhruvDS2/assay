@@ -114,10 +114,15 @@ def _summary_dict(summary, args, gate_ok, reasons) -> dict:
     }
 
 
-def build_run_payload(summary, *, agent: str, conditions: str, trials: int) -> dict:
-    """The /api/runs body for one eval: headline numbers + the self-contained B1 report.
+def build_run_payload(summary, *, agent: str, conditions: str, trials: int,
+                      cost_usd: float | None = None, gate_passed: bool | None = None) -> dict:
+    """The /api/runs body for one eval: headline numbers, the self-contained B1 report,
+    and the per-trial records the dashboard renders (bench.view). `trials` stays the
+    trials-per-cell count; the records go under `trial_records`. cost_usd and
+    gate_passed stay None unless the caller actually knows them.
     Pure (no network) so the eval->dashboard contract is unit-testable."""
     from bench.report import render_report
+    from bench.view import trials_from_summary
 
     return {
         "agent": agent,
@@ -128,6 +133,9 @@ def build_run_payload(summary, *, agent: str, conditions: str, trials: int) -> d
         "report_html": render_report(
             summary, title="Assay — agent eval",
             subtitle=f"agent={agent} · conditions={conditions} · trials={trials}"),
+        "trial_records": trials_from_summary(summary),
+        "cost_usd": cost_usd,
+        "gate_passed": gate_passed,
     }
 
 
