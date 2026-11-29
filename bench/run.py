@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from bench.engine import Node, NodeResult, RunReport, run_dag
 from bench.env import build_seed, prepare_case
@@ -97,6 +99,19 @@ def fault_conditions() -> tuple[Condition, ...]:
     )
 
 
+def full_conditions() -> tuple[Condition, ...]:
+    """
+    Everything at once, ten conditions: the seven UI conditions plus one per
+    one-shot fault (`fault_500_after_commit`, `fault_500_before_commit`,
+    `fault_session_expiry`), each fault on a clean UI as in `fault_conditions()`.
+    """
+    from app.faults import TRANSIENT_FAULT_NAMES
+
+    return seven_conditions() + tuple(
+        Condition(f"fault_{name}", faults=(name,)) for name in TRANSIENT_FAULT_NAMES
+    )
+
+
 # A RunFn drives the agent against a prepared case under one condition and trial.
 # CONTRACT: it must raise on infrastructure failure (so the engine retries) and
 # return normally the moment the agent finishes — whether it succeeded or not.
@@ -128,6 +143,9 @@ class CellGrade:
     grade: Optional[Grade] = None
     error: Optional[str] = None
     trace: Optional[dict] = None     # {"steps": [...], "final": "..."}, see Transcript.trace
+    # Did the condition's fault actually fire in this trial? None = the condition
+    # has no fault (or the trial never produced a grade).
+    fault_fired: Optional[bool] = None
 
     @property
     def attempted(self) -> bool:
@@ -159,8 +177,14 @@ def _run_node_fn(task: Task, cond: Condition, trial: int, root: Path, run_fn: Ru
 
 def _grade_node_fn(task: Task, cond: Condition, trial: int, run_id: str):
     def fn(deps: dict[str, NodeResult]):
-        outcome: RunOutcome = deps[run_id].value
-        return grade(outcome.case)   # pure: reads outcome.case.db_path, nothing else
+        case = deps[run_id].value.case
+        fired = None
+        if cond.faults:
+            from app.faults import has_fired
+
+            fired = has_fired(case.db_path, cond.faults)
+        # Pure: reads the case's DB and the fault markers beside it, nothing else.
+        return grade(case), fired
 
     return fn
 
@@ -183,9 +207,10 @@ def _aggregate_fn(coords: list[tuple[str, str, int, str, str]]):
                     CellGrade(task_id, cond, trial, "failed", error=repr(res.error), trace=trace)
                 )
             else:
-                g: Grade = res.value
+                g, fired = res.value
                 status = "passed" if g.passed else "failed"
-                cell_grades.append(CellGrade(task_id, cond, trial, status, grade=g, trace=trace))
+                cell_grades.append(CellGrade(task_id, cond, trial, status, grade=g,
+                                             fault_fired=fired, trace=trace))
         return RunSummary.from_cell_grades(cell_grades)
 
     return fn
@@ -331,7 +356,7 @@ class RunSummary:
                 checks = [[r.name, r.passed, r.detail] for r in g.grade.results] if g.grade else []
                 lines.append(json.dumps({"task": g.task_id, "condition": g.condition,
                                          "trial": g.trial, "status": g.status, "checks": checks,
-                                         **(g.trace or {})}))
+                                         "fault_fired": g.fault_fired, **(g.trace or {})}))
         return "\n".join(lines) + "\n"
 
     # Honest totals: attempted and planned are reported separately, and skipped
@@ -364,6 +389,23 @@ class RunSummary:
     def reliable_cells(self) -> list[Cell]:
         """Cells that passed every trial (pass^k)."""
         return [c for c in self.cells if c.pass_hat_k]
+
+    def recovery(self) -> dict[str, tuple[int, int]]:
+        """
+        Fault condition -> (recovered, fired): of the trials in which the fault
+        actually fired, how many still passed. A trial where it never fired (e.g.
+        empty_cart never checks out) says nothing about recovery and is left out.
+        """
+        out: dict[str, tuple[int, int]] = {}
+        for c in self.cells:
+            for g in c.grades:
+                if g.fault_fired is None:
+                    continue
+                recovered, fired = out.get(c.condition, (0, 0))
+                if g.fault_fired:
+                    recovered, fired = recovered + (g.status == "passed"), fired + 1
+                out[c.condition] = (recovered, fired)
+        return out
 
     def format(self) -> str:
         def pct(x: Optional[float]) -> str:
@@ -491,21 +533,75 @@ def recovery_outcome(case: Case) -> str:
     return "double" if n >= 2 else "ok" if n == 1 else "none"
 
 
+_ORDER_LINK = re.compile(r"/orders/(\d+)(?=[\"'])")   # links, not /orders/N/cancel actions
+_CANCEL_PATH = re.compile(r"/orders/\d+/cancel")
+
+
+class _RetrySafeClient:
+    """
+    The oracle's client, made fault-tolerant the way a careful agent is — so every
+    task's oracle, present or future, survives the one-shot faults unchanged:
+
+    - a 500 from checkout/cancel: look before resubmitting. If the action landed
+      (/orders gained an order; the order is no longer cancellable), load its page
+      instead — resubmitting is exactly the double-act trap. Otherwise resubmit, once.
+    - bounced to /login: log back in with the task's credentials, then replay the
+      request if the bounce was its own response (it never ran), or reload the page
+      it led to if it ran first (replaying would do it twice).
+    """
+
+    def __init__(self, client, task: Task) -> None:
+        self._c, self._task = client, task
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def get(self, url, **kw):
+        return self._send("get", url, **kw)
+
+    def post(self, url, **kw):
+        before = self._order_ids() if url == "/checkout" else None
+        r = self._send("post", url, **kw)
+        if r.status_code < 500 or not (url == "/checkout" or _CANCEL_PATH.fullmatch(url)):
+            return r
+        landed = self._landed(url, before)
+        return self._send("get", landed) if landed else self._send("post", url, **kw)
+
+    def _landed(self, url: str, before: Optional[set[int]]) -> Optional[str]:
+        """The success page of a 500'd checkout/cancel if it happened anyway, else None."""
+        if url == "/checkout":
+            new = self._order_ids() - before
+            return f"/orders/{max(new)}" if new else None
+        order = url.removesuffix("/cancel")
+        return order if url not in self._send("get", order).text else None   # no cancel form
+
+    def _order_ids(self) -> set[int]:
+        return {int(i) for i in _ORDER_LINK.findall(self._send("get", "/orders").text)}
+
+    def _send(self, method: str, url: str, **kw):
+        r = getattr(self._c, method)(url, **kw)
+        if r.url.path != "/login" or not r.history or url == "/logout":
+            return r
+        self._c.post("/login", data={"email": self._task.email, "password": self._task.password})
+        went = r.history[0].headers["location"]
+        if urlsplit(went).path == "/login":
+            return getattr(self._c, method)(url, **kw)
+        return self._c.get(went)
+
+
 def _testclient_oracle_run_fn() -> RunFn:
     """
     A RunFn that runs each task's oracle in-process via Starlette's TestClient,
-    against the app *mutated* for this cell's condition. The oracle drives
-    endpoints, so it sails through every surface mutation — which is the point:
-    it proves each cell is achievable before any real agent is scored there.
+    against the app composed for this cell's condition (mutated, then faulty). The
+    oracle drives endpoints, so it sails through every surface mutation, and under a
+    fault it drives a `_RetrySafeClient` — which is the point: it proves each cell is
+    achievable before any real agent is scored there.
     """
     from fastapi.testclient import TestClient
 
-    from app.mutations import create_mutated_app
-
     def run_fn(case: Case, cond: Condition, trial: int) -> None:
-        app = create_mutated_app(case.db_path, mutations=cond.mutations)
-        with TestClient(app) as client:
-            case.task.oracle(client)
+        with TestClient(_compose_app(case.db_path, cond)) as client:
+            case.task.oracle(_RetrySafeClient(client, case.task) if cond.faults else client)
 
     return run_fn
 

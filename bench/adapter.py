@@ -32,7 +32,8 @@ BUILTINS: tuple[str, ...] = ("oracle", "hardened", "llm")
 def policy_run_fn(make_policy: Callable, *, max_steps: int = 25) -> RunFn:
     """
     Turn a per-case `Policy` factory into a `RunFn` that drives it against the shop
-    mutated for the cell's condition. The BYO helper for Policy-based agents:
+    composed for the cell's condition (mutations AND faults). The BYO helper for
+    Policy-based agents:
 
         def make_agent(case):
             return MyPolicy(...)
@@ -41,12 +42,11 @@ def policy_run_fn(make_policy: Callable, *, max_steps: int = 25) -> RunFn:
     `make_policy(case)` is called once per case, so stateful policies get a fresh
     instance per run (never shared across cases).
     """
-    from app.mutations import create_mutated_app
     from bench.agent import TestClientBrowser, run
+    from bench.run import _compose_app
 
     async def run_fn(case, condition, trial):
-        app = create_mutated_app(case.db_path, mutations=condition.mutations)
-        browser = TestClientBrowser(app)
+        browser = TestClientBrowser(_compose_app(case.db_path, condition))
         instruction = case.task.instruction("http://shop")
         return await run(instruction, browser, make_policy(case), max_steps=max_steps)
 

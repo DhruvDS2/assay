@@ -666,15 +666,14 @@ class LLMPolicy:
 
 def llm_run_fn(*, model: str = "claude-opus-4-8", max_steps: int = 25):
     """
-    A bench/run.py `RunFn` that drives an `LLMPolicy` against the app **mutated**
-    for the cell's condition. A fresh policy and browser per case; the mutated app
-    is what makes the matrix's seven columns mean something for a real agent.
+    A bench/run.py `RunFn` that drives an `LLMPolicy` against the app composed for
+    the cell's condition — mutated AND faulty. A fresh policy and browser per case;
+    the composed app is what makes the matrix's columns mean something for a real agent.
     """
-    from app.mutations import create_mutated_app
+    from bench.run import _compose_app
 
     async def run_fn(case, condition, trial) -> Transcript:
-        app = create_mutated_app(case.db_path, mutations=condition.mutations)
-        browser = TestClientBrowser(app)
+        browser = TestClientBrowser(_compose_app(case.db_path, condition))
         instruction = case.task.instruction("http://shop")
         return await run(instruction, browser, LLMPolicy(model=model), max_steps=max_steps)
 

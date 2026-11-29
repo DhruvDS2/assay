@@ -31,9 +31,10 @@ import tempfile
 
 
 def _conditions(name: str):
-    from bench.run import CLEAN, fault_conditions, seven_conditions
+    from bench.run import CLEAN, fault_conditions, full_conditions, seven_conditions
 
-    return {"clean": (CLEAN,), "seven": seven_conditions(), "faults": fault_conditions()}[name]
+    return {"clean": (CLEAN,), "seven": seven_conditions(), "faults": fault_conditions(),
+            "full": full_conditions()}[name]
 
 
 def _select_tasks(csv: str):
@@ -57,7 +58,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent", default="oracle",
                    help="built-in (oracle|hardened|llm) or a 'module:factory' entrypoint")
     p.add_argument("--model", default=None, help="model id for the llm agent")
-    p.add_argument("--conditions", choices=["clean", "seven", "faults"], default="seven")
+    p.add_argument("--conditions", choices=["clean", "seven", "faults", "full"],
+                   default="seven")
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     p.add_argument("--report", default=None, help="write the HTML report to this path")

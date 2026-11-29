@@ -32,10 +32,13 @@ def prepare_case(task: Task, workdir: str | Path, seed: str | Path) -> Case:
     After this returns, the database is exactly the world the agent should
     start in, and the baseline records what existed before it touched anything.
     """
+    from app.faults import clear_fault_markers   # local: keeps bench.env light to import
+
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     db_path = workdir / f"{task.id}.db"
     shutil.copyfile(seed, db_path)
+    clear_fault_markers(db_path)   # a retry reuses the workdir; no fault "already fired"
 
     conn = connect(db_path)
     try:
