@@ -97,6 +97,11 @@ class Transcript:
     def mistakes(self) -> list[Step]:
         return [s for s in self.steps if s.error is not None]
 
+    def trace(self) -> dict:
+        """The run as a small JSON-able record: every action taken + the final message."""
+        return {"steps": [_step_record(s) for s in self.steps if s.action.kind != "stop"],
+                "final": self.stopped_reason}
+
 
 class AgentActionError(Exception):
     """
@@ -301,6 +306,53 @@ _WS_RE = re.compile(r"\s+")
 def visible_text(html: str) -> str:
     """Cheap tag-strip for readable transcripts and (later) LLM prompts."""
     return _WS_RE.sub(" ", unescape(_TAG_RE.sub(" ", html))).strip()
+
+
+# ------------------------------------------------------------------ step trace
+
+
+def _input_tag(html: str, selector: str) -> str:
+    """The <input>/<textarea> tag a fill selector (#id or name=x) points at."""
+    sel = selector.strip()
+    attr, val = ("id", sel[1:]) if sel.startswith("#") else ("name", _attr(sel, "name") or "")
+    m = re.search(rf'<(?:input|textarea)\b[^>]*\b{attr}="{re.escape(val)}"[^>]*>', html) if val else None
+    return m.group(0) if m else ""
+
+
+def _element_label(html: str, action: Action) -> str:
+    """The visible label of the element an action targets, as this page shows it."""
+    if action.kind == "fill":
+        fid = re.search(r'\bid="([^"]+)"', _input_tag(html, action.target))
+        m = fid and re.search(rf'<label\b[^>]*\bfor="{re.escape(fid.group(1))}"[^>]*>(.*?)</label>',
+                              html, re.S)
+        return visible_text(m.group(1)) if m else ""
+    if action.kind != "click":
+        return ""
+    page, sel = _PageModel.parse(html), action.target.strip()
+    if sel.startswith("text="):                     # same resolution order as the browser
+        want = sel[len("text="):].strip().strip("\"'").lower()
+        hits = [lk.text for lk in page.links if want in lk.text.lower()]
+        hits += [b for f in page.forms for b in f.buttons if want in b.lower()]
+        return hits[0] if hits else ""
+    href = _attr(sel, "href") or (sel if sel.startswith("/") else None)
+    if href:
+        return next((lk.text for lk in page.links if lk.href == href), "")
+    action_attr = _attr(sel, "action")
+    return next((b for f in page.forms if f.action == action_attr for b in f.buttons if b), "")
+
+
+def _step_record(step: Step) -> dict:
+    """One trace line: action, page path, target, visible label, typed value, error."""
+    a, html = step.action, step.observation.html
+    rec = {"action": a.kind, "url": urlsplit(step.observation.url).path or "/", "target": a.target}
+    label = _element_label(html, a)
+    if label:
+        rec["label"] = label
+    if a.kind == "fill":
+        rec["value"] = "***" if 'type="password"' in _input_tag(html, a.target) else a.value
+    if step.error:
+        rec["error"] = step.error
+    return rec
 
 
 def _attr(selector: str, name: str) -> Optional[str]:

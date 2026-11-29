@@ -153,9 +153,15 @@ def main(argv: list[str] | None = None) -> int:
 
     gate_ok, reasons = _gate(summary, min_pass_rate=args.min_pass_rate, allow_skips=args.allow_skips)
 
+    traces = None
     if args.report:
+        from pathlib import Path
+
         from bench.report import write_report
 
+        # Step traces first, so they survive even if rendering the report fails.
+        traces = Path(args.report).with_suffix(".trace.jsonl")
+        traces.write_text(summary.trace_jsonl())
         write_report(summary, args.report,
                      title="Assay — agent eval",
                      subtitle=f"agent={args.agent} · conditions={args.conditions} · trials={args.trials}")
@@ -177,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agent={args.agent}  conditions={args.conditions}  trials={args.trials}")
         if args.report:
             print(f"report: {args.report}")
+            print(f"traces: {traces}")
         if push_msg is not None:
             print(push_msg)
         print("GATE: PASS" if gate_ok else "GATE: FAIL — " + "; ".join(reasons))

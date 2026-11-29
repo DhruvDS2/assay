@@ -36,6 +36,7 @@ convention:
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -113,6 +114,7 @@ class RunOutcome:
     case: Case
     condition: str
     trial: int
+    trace: Optional[dict] = None     # the agent's step trace, when the run_fn returns a Transcript
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,7 @@ class CellGrade:
     status: str                      # "passed" | "failed" | "skipped"
     grade: Optional[Grade] = None
     error: Optional[str] = None
+    trace: Optional[dict] = None     # {"steps": [...], "final": "..."}, see Transcript.trace
 
     @property
     def attempted(self) -> bool:
@@ -147,8 +150,9 @@ def _run_node_fn(task: Task, cond: Condition, trial: int, root: Path, run_fn: Ru
         # the latter so a transport error still raises => infra => engine retries.
         result = run_fn(case, cond, trial)   # raises => infra => retried on a new DB
         if inspect.isawaitable(result):
-            await result
-        return RunOutcome(case=case, condition=cond.name, trial=trial)
+            result = await result
+        trace = result.trace() if callable(getattr(result, "trace", None)) else None
+        return RunOutcome(case=case, condition=cond.name, trial=trial, trace=trace)
 
     return fn
 
@@ -161,12 +165,14 @@ def _grade_node_fn(task: Task, cond: Condition, trial: int, run_id: str):
     return fn
 
 
-def _aggregate_fn(coords: list[tuple[str, str, int, str]]):
-    """coords: (task_id, condition, trial, grade_node_id) for every planned trial."""
+def _aggregate_fn(coords: list[tuple[str, str, int, str, str]]):
+    """coords: (task_id, condition, trial, grade_node_id, run_node_id) per planned trial."""
 
     def fn(deps: dict[str, NodeResult]) -> "RunSummary":
         cell_grades: list[CellGrade] = []
-        for task_id, cond, trial, gid in coords:
+        for task_id, cond, trial, gid, rid in coords:
+            run_res = deps.get(rid)
+            trace = run_res.value.trace if run_res is not None and run_res.ok else None
             res = deps.get(gid)
             if res is None or res.status == "skipped":
                 cell_grades.append(CellGrade(task_id, cond, trial, "skipped"))
@@ -174,12 +180,12 @@ def _aggregate_fn(coords: list[tuple[str, str, int, str]]):
                 # A grade node should not raise (grade() swallows check crashes),
                 # but if it does the trial ran — count it attempted, not passed.
                 cell_grades.append(
-                    CellGrade(task_id, cond, trial, "failed", error=repr(res.error))
+                    CellGrade(task_id, cond, trial, "failed", error=repr(res.error), trace=trace)
                 )
             else:
                 g: Grade = res.value
                 status = "passed" if g.passed else "failed"
-                cell_grades.append(CellGrade(task_id, cond, trial, status, grade=g))
+                cell_grades.append(CellGrade(task_id, cond, trial, status, grade=g, trace=trace))
         return RunSummary.from_cell_grades(cell_grades)
 
     return fn
@@ -219,7 +225,7 @@ def build_graph(
     seed_file = Path(seed_path) if seed_path is not None else root / "seed.db"
 
     nodes: list[Node] = [Node("seed", lambda _deps: build_seed(seed_file))]
-    coords: list[tuple[str, str, int, str]] = []
+    coords: list[tuple[str, str, int, str, str]] = []
 
     for task in tasks:
         for cond in conditions:
@@ -243,13 +249,13 @@ def build_graph(
                         deps=(run_id,),
                     )
                 )
-                coords.append((task.id, cond.name, trial, grade_id))
+                coords.append((task.id, cond.name, trial, grade_id, run_id))
 
     nodes.append(
         Node(
             "aggregate",
             _aggregate_fn(coords),
-            deps=tuple(c[3] for c in coords),
+            deps=tuple(d for c in coords for d in (c[3], c[4])),
             tolerate_dep_failure=True,
         )
     )
@@ -316,6 +322,17 @@ class RunSummary:
             for (t, c) in order
         )
         return cls(cells=cells)
+
+    def trace_jsonl(self) -> str:
+        """One JSON line per trial: where it sits, its grade (named checks), its step trace."""
+        lines = []
+        for cell in self.cells:
+            for g in cell.grades:
+                checks = [[r.name, r.passed, r.detail] for r in g.grade.results] if g.grade else []
+                lines.append(json.dumps({"task": g.task_id, "condition": g.condition,
+                                         "trial": g.trial, "status": g.status, "checks": checks,
+                                         **(g.trace or {})}))
+        return "\n".join(lines) + "\n"
 
     # Honest totals: attempted and planned are reported separately, and skipped
     # (infra never let the agent try) is never folded into "failed".

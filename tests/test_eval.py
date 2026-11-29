@@ -72,3 +72,18 @@ def test_dispatcher_rejects_stray_flags_on_noarg_command(capsys):
     # selfcheck takes no options; a stray flag is an error, not silently ignored.
     assert cli.main(["selfcheck", "--bogus"]) == 2
     assert "takes no options" in capsys.readouterr().out
+
+
+def test_each_trial_saves_a_step_trace_next_to_its_grade(tmp_path, capsys):
+    report = tmp_path / "r.html"
+    eval_main(["--agent", "hardened", "--tasks", "buy_blue_shirt", "--conditions", "clean",
+               "--trials", "1", "--report", str(report)])
+    [line] = (tmp_path / "r.trace.jsonl").read_text().splitlines()   # one line per trial
+    trial = json.loads(line)
+    assert (trial["task"], trial["condition"], trial["status"]) == ("buy_blue_shirt", "clean", "passed")
+    assert all(passed for _name, passed, _detail in trial["checks"])  # the grade rides along
+    steps = {(s["action"], s.get("label")): s for s in trial["steps"]}
+    assert steps[("fill", "Email")]["url"] == "/login"               # element by visible label
+    assert steps[("fill", "Password")]["value"] == "***"             # secrets never land in a trace
+    assert ("click", "Place order") in steps
+    assert trial["final"].startswith("verified")                     # the agent's final message
