@@ -22,6 +22,12 @@ A pushed run carries its per-trial records (`trial_records`, the bench.view inpu
 The run page renders them through bench.view.run_view and the report's shared partials,
 so the dashboard and the report show the same matrix. Runs pushed before records
 existed keep their headline numbers and stored report.
+
+The Review queue page lists the trials whose SQL grade is certain but doesn't explain
+them (the agent claimed done and the DB disagrees, a fault fired before a failure, the
+trial was never graded) and keeps one human verdict per trial in the tenant's own
+runs.db (`reviews`). It is not bench/review_queue.py: that one routes *uncertain*
+non-SQL grader verdicts (Wilson bands straddling a threshold) to a human.
 """
 
 from __future__ import annotations
@@ -73,6 +79,15 @@ CREATE TABLE IF NOT EXISTS runs (
   cost_usd      REAL,
   gate_passed   INTEGER
 );
+CREATE TABLE IF NOT EXISTS reviews (
+  run_id        INTEGER NOT NULL REFERENCES runs(id),
+  task          TEXT NOT NULL,
+  condition     TEXT NOT NULL,
+  trial         INTEGER NOT NULL,
+  verdict       TEXT NOT NULL,
+  resolved_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (run_id, task, condition, trial)
+);
 """
 
 # Columns added after the first release, ALTERed onto runs DBs created before them.
@@ -109,6 +124,33 @@ class Run:
     @property
     def pass_rate(self) -> Optional[float]:
         return self.passed / self.planned if self.planned else None
+
+
+# Why a trial needs a human look, worst first: (label, chip kind). A trial is listed
+# once, under the first reason it matches (see _review_reason).
+REVIEW_REASONS = (("claimed done, DB disagrees", "fail"),
+                  ("fault fired, then failed", "warn"),
+                  ("never graded", "warn"))
+VERDICTS = {"agent_error": "agent error", "instrument": "grader or instrument issue",
+            "site_fault": "site fault", "ok": "ok on review"}
+
+
+@dataclass(frozen=True)
+class ReviewItem:
+    run: Run
+    cell: dict                          # the run view's cell (task, variant, id)
+    trial: dict                         # the run view's trial (status, checks, final, ...)
+    reason: int                         # index into REVIEW_REASONS
+    verdict: Optional[str] = None       # a VERDICTS key once a human resolved it
+    resolved_at: Optional[str] = None
+
+    @property
+    def key(self) -> tuple[int, str, str, int]:
+        return (self.run.id, self.cell["task"], self.cell["variant"], self.trial["trial"])
+
+
+def _new_api_key() -> str:
+    return "ak_" + secrets.token_urlsafe(24)
 
 
 def _api_key_hash(key: str) -> str:
@@ -150,8 +192,8 @@ class TenantStore:
 
     def create_tenant(self, slug: str, name: str, email: str, password: str) -> tuple[Tenant, str]:
         """Create a tenant and return it plus its API key. The key is shown ONCE — only
-        its hash is stored, so it can't be recovered later (rotate by re-creating)."""
-        api_key = "ak_" + secrets.token_urlsafe(24)
+        its hash is stored, so it can't be recovered later (rotate_api_key replaces it)."""
+        api_key = _new_api_key()
         conn = self._control()
         try:
             cur = conn.execute(
@@ -165,6 +207,19 @@ class TenantStore:
             conn.close()
         self._runs(slug).close()   # materialize the tenant's isolated runs DB
         return Tenant(id=tid, slug=slug, name=name, email=email), api_key
+
+    def rotate_api_key(self, tenant: Tenant) -> str:
+        """Mint a new key and replace the stored hash, so the old key stops working at
+        once. Returns the new key; like create_tenant's, it can only be shown now."""
+        api_key = _new_api_key()
+        conn = self._control()
+        try:
+            conn.execute("UPDATE tenants SET api_key_hash = ? WHERE id = ?",
+                         (_api_key_hash(api_key), tenant.id))
+            conn.commit()
+        finally:
+            conn.close()
+        return api_key
 
     def tenant_by_id(self, tenant_id: int) -> Optional[Tenant]:
         conn = self._control()
@@ -287,6 +342,44 @@ class TenantStore:
             conn.close()
         return json.loads(r["trial_records"]) if r and r["trial_records"] is not None else None
 
+    def runs_with_records(self, tenant: Tenant) -> list[tuple[Run, list[dict]]]:
+        """Every run in this tenant's DB that carries per-trial records, newest first."""
+        conn = self._runs(tenant.slug)
+        try:
+            rows = conn.execute(f"SELECT {_RUN_COLUMNS}, trial_records FROM runs "
+                                "WHERE trial_records IS NOT NULL ORDER BY id DESC").fetchall()
+        finally:
+            conn.close()
+        return [(_row_to_run(r), json.loads(r["trial_records"])) for r in rows]
+
+    def reviews(self, tenant: Tenant) -> dict[tuple[int, str, str, int], tuple[str, str]]:
+        """Human verdicts in this tenant's DB: (run_id, task, condition, trial) ->
+        (verdict, resolved_at)."""
+        conn = self._runs(tenant.slug)
+        try:
+            rows = conn.execute("SELECT * FROM reviews").fetchall()
+        finally:
+            conn.close()
+        return {(r["run_id"], r["task"], r["condition"], r["trial"]): (r["verdict"], r["resolved_at"])
+                for r in rows}
+
+    def resolve_review(self, tenant: Tenant, run_id: int, task: str, condition: str,
+                       trial: int, verdict: str) -> None:
+        """Record a human verdict on one trial (this tenant's DB only; resolving again
+        replaces it). The caller checks the trial is in the tenant's review queue."""
+        if verdict not in VERDICTS:
+            raise ValueError(f"unknown verdict {verdict!r}")
+        conn = self._runs(tenant.slug)
+        try:
+            conn.execute(
+                "INSERT INTO reviews (run_id, task, condition, trial, verdict) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (run_id, task, condition, trial) "
+                "DO UPDATE SET verdict = excluded.verdict, resolved_at = datetime('now')",
+                (run_id, task, condition, trial, verdict))
+            conn.commit()
+        finally:
+            conn.close()
+
 
 # ----------------------------------------------------------------- HTML
 
@@ -296,7 +389,7 @@ DASH = "—"   # an unknown value, never a placeholder number
 # Layout the design system has no class for yet (a centered auth page, a row of
 # actions, a vertical stack, a shrinkable grid column). Token values only.
 
-# (key, label, icon). Only Runs and Matrix have pages; the rest render disabled.
+# (key, label, icon). Agents and Settings have no page yet and render disabled.
 _NAV = (("runs", "Runs", "runs"), ("matrix", "Matrix", "grid"), ("review", "Review queue", "inbox"),
         ("agents", "Agents", "agent"), ("keys", "API keys", "key"), ("settings", "Settings", "gear"))
 _TABS = (("summary", "Summary"), ("cases", "Cases"), ("trace", "Trace"), ("cost", "Cost"))
@@ -348,17 +441,20 @@ def _empty(title: str, text: str, *, icon: str = "", action: str = "") -> str:
 
 
 def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[str, str]],
-           main: str, active: str = "runs", actions: str = "") -> str:
+           main: str, active: str = "runs", actions: str = "", pending: int = 0) -> str:
     """Sidebar + top bar around `main`. crumbs: (label, href); the last is the current page.
     Matrix links to the latest run with structured results; pages that don't exist yet
-    are disabled, and only Runs carries a count (the only real one)."""
+    are disabled. Counts are real and shown only when non-zero: Runs counts runs, Review
+    queue counts the items still waiting for a verdict (`pending`)."""
     latest = next((r for r in runs if r.has_results), None)
-    hrefs = {"runs": "/", "matrix": f"/runs/{latest.id}?tab=summary" if latest else None}
+    hrefs = {"runs": "/", "matrix": f"/runs/{latest.id}?tab=summary" if latest else None,
+             "review": "/review", "keys": "/keys"}
+    counts = {"runs": len(runs), "review": pending}
     items = []
     for key, label, icon in _NAV:
         inner = ui.icon(icon) + esc(label)
-        if key == "runs" and runs:
-            inner += f'<span class="chip count mono">{len(runs)}</span>'
+        if counts.get(key):
+            inner += f'<span class="chip count mono">{counts[key]}</span>'
         href = hrefs.get(key)
         if href is None:
             items.append(f'<a class="nav-item" role="link" aria-disabled="true">{inner}</a>')
@@ -422,7 +518,7 @@ def _login_html(error: str = "", email: str = "") -> str:
 # -- runs list
 
 
-def _runs_html(tenant: Tenant, runs: list[Run]) -> str:
+def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0) -> str:
     heading = _heading("Runs", f"{esc(tenant.name)} · every run graded by SQL against its own database. "
                                "Newest first; Δ compares each run with the one before it.")
     if not runs:
@@ -458,7 +554,8 @@ def _runs_html(tenant: Tenant, runs: list[Run]) -> str:
             '<th class="num">Cases</th><th class="num">Cost</th><th>Status</th></tr></thead>'
             f'<tbody data-enter-rows>{"".join(rows)}</tbody></table></div></div>'
         )
-    return _shell(tenant, runs, title="Runs", crumbs=[("Runs", "/")], main=heading + table)
+    return _shell(tenant, runs, title="Runs", crumbs=[("Runs", "/")], main=heading + table,
+                  pending=pending)
 
 
 # -- run detail
@@ -532,7 +629,7 @@ def _cost_tab(view: dict) -> str:
 
 
 def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
-              records: Optional[list[dict]], tab: str) -> str:
+              records: Optional[list[dict]], tab: str, pending: int = 0) -> str:
     gate = f"gate {DASH}" if run.gate_passed is None else _gate_chip(run.gate_passed)
     sub = (f'<span class="mono">{esc(run.agent)}</span> · {esc(run.conditions)} · '
            f'<span class="mono">{run.trials}</span> trial{"" if run.trials == 1 else "s"} per cell · '
@@ -550,7 +647,8 @@ def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
             "This run predates structured results",
             f"It was pushed before runs carried per-trial records, so there is no matrix, case "
             f"list or trace to show. {note}", icon="runs", action=link)
-        return _shell(tenant, runs, title=f"Run #{run.id}", crumbs=crumbs, main=main)
+        return _shell(tenant, runs, title=f"Run #{run.id}", crumbs=crumbs, main=main,
+                      pending=pending)
 
     tab = tab if tab in dict(_TABS) else "summary"
     idx = next(i for i, r in enumerate(runs) if r.id == run.id)
@@ -571,14 +669,168 @@ def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
     active = "matrix" if tab == "summary" and latest and latest.id == run.id else "runs"
     actions = f'<a class="btn" href="/runs/{run.id}/report">Open report</a>' if report_html else ""
     return _shell(tenant, runs, title=f"Run #{run.id}", crumbs=crumbs,
-                  main=heading + tabs + content, active=active, actions=actions)
+                  main=heading + tabs + content, active=active, actions=actions, pending=pending)
 
 
-def _not_found_html(tenant: Tenant, runs: list[Run]) -> str:
+# -- review queue
+
+
+def _review_reason(trial: dict) -> Optional[int]:
+    """Index into REVIEW_REASONS, or None when the SQL grade explains the trial: it
+    passed, or it failed by running out of steps with no fault in play."""
+    if trial["status"] == "failed" and trial["final"] != "max_steps":
+        return 0       # the agent stopped on its own, so it believed it was done
+    if trial["status"] == "failed" and trial["fault_fired"]:
+        return 1       # was it the fault or the agent?
+    if trial["status"] == "skipped":
+        return 2       # infra never let it be graded
+    return None
+
+
+def review_queue(results: list[tuple[Run, list[dict]]],
+                 reviews: dict[tuple[int, str, str, int], tuple[str, str]]) -> list[ReviewItem]:
+    """Every trial across these runs (newest first) that needs a human look, with its
+    verdict if one was given. Worst reason first, then newest run, then the run view's
+    order (worst task first)."""
+    items = []
+    for run, records in results:
+        for cell, t in _trial_rows(run_view(records, agent=run.agent)):
+            reason = _review_reason(t)
+            if reason is not None:
+                verdict, at = reviews.get((run.id, cell["task"], cell["variant"], t["trial"]),
+                                          (None, None))
+                items.append(ReviewItem(run, cell, t, reason, verdict, at))
+    return sorted(items, key=lambda i: i.reason)    # stable: keeps the run + view order
+
+
+_REVIEW_HEAD = ('<th>Run</th><th>Task</th><th>Condition</th><th class="num">Trial</th>'
+                '<th>Reason</th>')
+
+
+def _review_cells(item: ReviewItem) -> str:
+    """The columns both review tables share: where the trial is and why it's listed.
+    The task links to the trial on the run's Trace tab, as on the Cases tab."""
+    run, cell, t = item.run, item.cell, item.trial
+    label, kind = REVIEW_REASONS[item.reason]
+    return (f'<td><a class="mono" href="/runs/{run.id}">#{run.id}</a></td>'
+            f'<td><a class="mono" href="/runs/{run.id}?tab=trace#{esc(_anchor(cell, t))}">{esc(cell["task"])}</a></td>'
+            f'<td class="mono muted">{esc(cell["variant"])}</td>'
+            f'<td class="num">{t["trial"]}</td>'
+            f'<td>{ui.chip(kind, label)}</td>')
+
+
+def _resolve_form(item: ReviewItem) -> str:
+    run_id, task, condition, trial = item.key
+    options = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in VERDICTS.items())
+    return (
+        '<form class="row" method="post" action="/review/resolve">'
+        f'<input type="hidden" name="run_id" value="{run_id}">'
+        f'<input type="hidden" name="task" value="{esc(task)}">'
+        f'<input type="hidden" name="condition" value="{esc(condition)}">'
+        f'<input type="hidden" name="trial" value="{trial}">'
+        f'<select class="input" name="verdict" required '
+        f'aria-label="Verdict for {esc(task)} on {esc(condition)}, trial {trial}">'
+        f'<option value="" selected disabled>Verdict…</option>{options}</select>'
+        '<button class="btn" type="submit">Resolve</button></form>'
+    )
+
+
+def _review_table(title: str, items: list[ReviewItem], head: str, cells) -> str:
+    n = len(items)
+    rows = "".join(f"<tr>{_review_cells(i)}{cells(i)}</tr>" for i in items)
+    return (
+        '<div class="card" data-enter>'
+        f'<div class="card-head"><h2>{esc(title)}</h2>'
+        f'<span class="muted mono">{n} trial{"" if n == 1 else "s"}</span></div>'
+        f'<div class="matrix-scroll"><table class="table"><thead><tr>{_REVIEW_HEAD}{head}</tr></thead>'
+        f'<tbody data-enter-rows>{rows}</tbody></table></div></div>'
+    )
+
+
+def _review_html(tenant: Tenant, runs: list[Run], items: list[ReviewItem]) -> str:
+    pending = [i for i in items if i.verdict is None]
+    resolved = [i for i in items if i.verdict is not None]
+    heading = _heading("Review queue", "Trials the SQL grade alone doesn't explain, worst first. "
+                                       "A verdict records what a person found; the grade never changes.")
+
+    def open_cells(i: ReviewItem) -> str:
+        failing = [c["name"] for c in i.trial["checks"] if not c["passed"]]
+        return (f'<td class="mono">{esc(", ".join(failing)) if failing else DASH}</td>'
+                f'<td class="muted">{esc(i.trial["final"]) if i.trial["final"] else DASH}</td>'
+                f'<td>{_resolve_form(i)}</td>')
+
+    def resolved_cells(i: ReviewItem) -> str:
+        return (f'<td>{ui.chip("neutral", VERDICTS.get(i.verdict, i.verdict))}</td>'
+                f'<td class="mono muted">{_when(i.resolved_at)}</td>')
+
+    if pending:
+        queue = _review_table("Needs review", pending,
+                              "<th>Failing checks</th><th>Final message</th><th>Verdict</th>", open_cells)
+    elif not any(r.has_results for r in runs):
+        queue = _empty("Nothing to review", "Runs pushed with per-trial records show up here when "
+                       "a trial needs a human look.", icon="inbox")
+    else:
+        queue = _empty("Nothing to review", "Every flagged trial has a verdict." if resolved
+                       else "No trial in your runs needs a human look.", icon="inbox")
+    done = (_review_table("Resolved", resolved, "<th>Verdict</th><th>Resolved (UTC)</th>",
+                          resolved_cells) if resolved else "")
+    return _shell(tenant, runs, title="Review queue", crumbs=[("Review queue", "/review")],
+                  main=heading + queue + done, active="review", pending=len(pending))
+
+
+# -- API keys
+
+
+_KEY_USES = (
+    ("HTTP API", "<code>X-API-Key: &lt;key&gt;</code> header on <code>POST /api/runs</code>"),
+    ("Eval CLI", "<code>python -m bench eval --push-url &lt;this dashboard&gt; --push-key &lt;key&gt;</code>"),
+    ("GitHub Action", "repository secret <code>ASSAY_API_KEY</code>, passed as "
+                      "<code>push-key: ${{ secrets.ASSAY_API_KEY }}</code>"),
+)
+
+
+def _keys_html(tenant: Tenant, runs: list[Run], pending: int = 0,
+               new_key: Optional[str] = None) -> str:
+    """The workspace's one API key. Only its SHA-256 is stored, so the key itself shows
+    only on the response to a rotation."""
+    heading = _heading("API keys", "One key per workspace. The harness and CI push runs with it; "
+                                   "people sign in with email and password.")
+    fresh = ""
+    if new_key:
+        fresh = (
+            '<section class="card" data-enter>'
+            '<div class="card-head"><h2>New API key</h2>'
+            f'<div class="row">{ui.chip("warn", "shown once")}{ui.chip("warn", "old key revoked")}</div></div>'
+            f'<div class="card-body stack-md"><p><code>{esc(new_key)}</code></p>'
+            '<p class="muted" role="alert">The old key stopped working just now: anything still pushing '
+            "with it gets 401. Copy this one now. Only its SHA-256 is stored, so it can't be shown again.</p>"
+            '</div></section>'
+        )
+    uses = "".join(f"<tr><td>{label}</td><td>{how}</td></tr>" for label, how in _KEY_USES)
+    key = (
+        '<div class="card" data-enter>'
+        f'<div class="card-head"><h2>Workspace key</h2>{ui.chip("pass", "active")}</div>'
+        '<div class="card-body"><p class="muted">One key exists for this workspace. Only its SHA-256 '
+        "is stored, so it can't be shown here; if it's lost, rotate it.</p></div>"
+        '<div class="matrix-scroll"><table class="table"><thead><tr><th>Used by</th><th>How</th></tr></thead>'
+        f'<tbody data-enter-rows>{uses}</tbody></table></div></div>'
+    )
+    rotate = (
+        '<div class="card" data-enter><div class="card-head"><h2>Rotate key</h2></div>'
+        '<div class="card-body stack-lg"><p class="muted">Mints a new key and revokes the current one '
+        "at once. Pushes that still use the old key get 401 until they're updated.</p>"
+        '<form method="post" action="/keys/rotate"><button class="btn" type="submit">Rotate key</button></form>'
+        '</div></div>'
+    )
+    return _shell(tenant, runs, title="API keys", crumbs=[("API keys", "/keys")],
+                  main=heading + fresh + key + rotate, active="keys", pending=pending)
+
+
+def _not_found_html(tenant: Tenant, runs: list[Run], pending: int = 0) -> str:
     main = _empty("No such run", "It doesn't exist in your workspace.", icon="runs",
                   action='<a class="btn" href="/">Back to runs</a>')
     return _shell(tenant, runs, title="Not found", crumbs=[("Runs", "/"), ("Not found", "")],
-                  main=main)
+                  main=main, pending=pending)
 
 
 _ERRORS = {
@@ -589,12 +841,13 @@ _ERRORS = {
 }
 
 
-def _error_html(tenant: Optional[Tenant], runs: list[Run], status: int) -> str:
+def _error_html(tenant: Optional[Tenant], runs: list[Run], status: int, pending: int = 0) -> str:
     """Any browser-facing error: inside the shell when signed in, a centered card when not."""
     title, text = _ERRORS.get(status, _ERRORS[500])
     if tenant:
         main = _empty(title, esc(text), icon="alert", action='<a class="btn" href="/">Back to runs</a>')
-        return _shell(tenant, runs, title=title, crumbs=[("Runs", "/"), (title, "")], main=main)
+        return _shell(tenant, runs, title=title, crumbs=[("Runs", "/"), (title, "")], main=main,
+                      pending=pending)
     body = (f'<main class="auth"><div class="auth-card">'
             + _empty(title, esc(text), icon="alert",
                      action='<a class="btn btn-primary" href="/login">Sign in</a>')
@@ -613,14 +866,22 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         tid = request.session.get("tenant_id")
         return store.tenant_by_id(tid) if tid else None
 
+    def queue(tenant: Tenant) -> list[ReviewItem]:
+        return review_queue(store.runs_with_records(tenant), store.reviews(tenant))
+
+    def pending(tenant: Tenant) -> int:
+        """The Review queue nav count: items still waiting for a verdict."""
+        return sum(1 for i in queue(tenant) if i.verdict is None)
+
     # Errors: browser routes get a design-system page; /api/* keeps FastAPI's JSON.
     def error_page(request: Request, status: int) -> HTMLResponse:
         try:
             tenant = current_tenant(request)
             runs = store.list_runs(tenant) if tenant else []
+            waiting = pending(tenant) if tenant else 0
         except Exception:                 # the error may be the store itself: show the signed-out page
-            tenant, runs = None, []
-        return HTMLResponse(_error_html(tenant, runs, status), status_code=status)
+            tenant, runs, waiting = None, [], 0
+        return HTMLResponse(_error_html(tenant, runs, status, waiting), status_code=status)
 
     @app.exception_handler(StarletteHTTPException)
     async def on_http_error(request: Request, exc: StarletteHTTPException):
@@ -673,7 +934,7 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         tenant = current_tenant(request)
         if not tenant:
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(_runs_html(tenant, store.list_runs(tenant)))
+        return HTMLResponse(_runs_html(tenant, store.list_runs(tenant), pending(tenant)))
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     def run_page(request: Request, run_id: int, tab: str = "summary"):
@@ -683,10 +944,10 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         runs = store.list_runs(tenant)
         got = store.get_run(tenant, run_id)   # scoped to this tenant's DB only
         if not got:
-            return HTMLResponse(_not_found_html(tenant, runs), status_code=404)
+            return HTMLResponse(_not_found_html(tenant, runs, pending(tenant)), status_code=404)
         run, report = got
         return HTMLResponse(_run_html(tenant, runs, run, report,
-                                      store.trial_records(tenant, run_id), tab))
+                                      store.trial_records(tenant, run_id), tab, pending(tenant)))
 
     @app.get("/runs/{run_id}/report", response_class=HTMLResponse)
     def run_stored_report(request: Request, run_id: int):
@@ -697,8 +958,47 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
             return RedirectResponse("/login", status_code=303)
         got = store.get_run(tenant, run_id)   # scoped to this tenant's DB only
         if not got or not got[1]:
-            return HTMLResponse(_not_found_html(tenant, store.list_runs(tenant)), status_code=404)
+            return HTMLResponse(_not_found_html(tenant, store.list_runs(tenant), pending(tenant)),
+                                status_code=404)
         return HTMLResponse(got[1], headers={"Content-Security-Policy": "sandbox allow-scripts"})
+
+    @app.get("/review", response_class=HTMLResponse)
+    def review_page(request: Request):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        return HTMLResponse(_review_html(tenant, store.list_runs(tenant), queue(tenant)))
+
+    @app.post("/review/resolve")
+    def review_resolve(request: Request, run_id: int = Form(...), task: str = Form(...),
+                       condition: str = Form(...), trial: int = Form(...), verdict: str = Form(...)):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        key = (run_id, task, condition, trial)
+        # Only an item in THIS tenant's queue can be resolved. Another tenant's run ids
+        # point into a different file, so they never match here.
+        if verdict not in VERDICTS or not any(i.key == key for i in queue(tenant)):
+            raise StarletteHTTPException(status_code=404)
+        store.resolve_review(tenant, *key, verdict)
+        return RedirectResponse("/review", status_code=303)
+
+    @app.get("/keys", response_class=HTMLResponse)
+    def keys_page(request: Request):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        return HTMLResponse(_keys_html(tenant, store.list_runs(tenant), pending(tenant)))
+
+    @app.post("/keys/rotate", response_class=HTMLResponse)
+    def keys_rotate(request: Request):
+        """The new key is in this response and nowhere else (only its hash is stored)."""
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        new_key = store.rotate_api_key(tenant)
+        return HTMLResponse(_keys_html(tenant, store.list_runs(tenant), pending(tenant), new_key),
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/runs")
     async def api_record_run(request: Request):

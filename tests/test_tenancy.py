@@ -11,6 +11,7 @@ app shell on every page, real numbers (unknown stays "—"), and the run tabs.
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 
 import pytest
@@ -164,9 +165,10 @@ def _assert_shell(page, slug):
                    '<form method="post" action="/logout"><button class="btn" type="submit">Sign out</button></form>',
                    f'<span>Assay</span><span class="label">{slug}</span>'):
         assert marker in page, marker
+    for href, name, label in (("/review", "inbox", "Review queue"), ("/keys", "key", "API keys")):
+        assert f'<a class="nav-item" href="{href}"' in page and f'>{icon(name)}{label}' in page, label
     # pages that don't exist yet: disabled, and no count badge on them
-    for label, name in (("Review queue", "inbox"), ("Agents", "agent"),
-                        ("API keys", "key"), ("Settings", "gear")):
+    for label, name in (("Agents", "agent"), ("Settings", "gear")):
         assert _disabled(label, name) in page, label
 
 
@@ -525,3 +527,168 @@ def test_browser_errors_render_the_error_page_and_api_errors_stay_json(tmp_path,
     boom = client.get("/")
     assert boom.status_code == 500 and "Something went wrong" in boom.text
     assert "ZeroDivisionError" not in boom.text                        # no internals leak
+
+
+# --------------------------------------------------------------- API keys + review queue
+
+def test_review_and_keys_require_login(tmp_path):
+    store = _store(tmp_path)
+    tenant, key = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _client(store)
+    for path in ("/review", "/keys"):
+        r = client.get(path, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login", path
+    form = {"run_id": 1, "task": "empty_cart", "condition": "clean", "trial": 0, "verdict": "ok"}
+    for path, data in (("/keys/rotate", None), ("/review/resolve", form)):
+        r = client.post(path, data=data, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login", path
+    assert store.tenant_by_api_key(key) == tenant          # a signed-out rotate changed nothing
+
+
+def test_rotate_key_shows_the_new_key_once_and_revokes_the_old(tmp_path):
+    store = _store(tmp_path)
+    tenant, old = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _login(_client(store))
+    run = {"agent": "llm", "conditions": "clean", "trials": 1, "planned": 1, "passed": 1}
+    _push(client, old, run)
+
+    page = client.get("/keys")
+    assert page.status_code == 200
+    _assert_shell(page.text, "acme")
+    assert '<a class="nav-item" href="/keys" aria-current="page">' in page.text
+    for use in ("X-API-Key", "POST /api/runs", "--push-key", "ASSAY_API_KEY"):
+        assert use in page.text, use
+    assert '<form method="post" action="/keys/rotate">' in page.text
+    assert "ak_" not in page.text                         # only a hash is stored: no key to show
+
+    rotated = client.post("/keys/rotate")
+    assert rotated.status_code == 200 and rotated.headers["cache-control"] == "no-store"
+    _assert_shell(rotated.text, "acme")
+    (new,) = re.findall(r"<code>(ak_[\w-]+)</code>", rotated.text)
+    assert new != old and "old key stopped working" in rotated.text
+    assert new not in client.get("/keys").text            # shown once
+
+    assert client.post("/api/runs", headers={"X-API-Key": old}, json=run).status_code == 401
+    _push(client, new, run)
+    assert store.tenant_by_api_key(new) == tenant and store.tenant_by_api_key(old) is None
+    assert len(store.list_runs(tenant)) == 2
+
+
+def _rec(task, status, *, condition="clean", final="done", fault=None, checks=None):
+    if checks is None:
+        checks = [] if status == "skipped" else [["cart_empty", status == "passed", ""]]
+    return {"task": task, "condition": condition, "trial": 0, "status": status, "checks": checks,
+            "fault_fired": fault, "steps": [], "final": final}
+
+
+# One trial of each kind the review queue has to tell apart.
+_REVIEW_RECORDS = [
+    _rec("buy_blue_shirt", "passed"),                                   # passed: not listed
+    _rec("buy_socks_x3", "failed", final="max_steps"),                  # out of steps: SQL explains it
+    _rec("empty_cart", "failed", final="cart is empty",                 # claimed done
+         checks=[["cart_empty", False, "2 left"], ["no_new_orders", True, "0 new"]]),
+    _rec("cancel_latest_order", "failed", condition="fault_error_on_checkout",
+         final="max_steps", fault=True),                                # fault fired, then failed
+    _rec("buy_tote_and_mug", "failed", condition="fault_error_on_checkout",
+         final="bought both", fault=True),                              # both: listed once, as claimed
+    _rec("set_cart_quantity", "skipped", final=""),                     # never graded
+]
+
+
+def _review_setup(tmp_path):
+    store = _store(tmp_path)
+    tenant, _ = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    store.record_run(tenant, agent="llm", conditions="clean", trials=1, planned=5, passed=0)  # no records
+    rid = store.record_run(tenant, agent="llm", conditions="clean, fault", trials=1, planned=6,
+                           passed=1, trial_records=_REVIEW_RECORDS)
+    return store, tenant, rid, _login(_client(store))
+
+
+def test_review_queue_lists_exactly_the_three_kinds(tmp_path):
+    store, tenant, rid, client = _review_setup(tmp_path)
+    page = client.get("/review").text
+    _assert_shell(page, "acme")
+    assert '<a class="nav-item" href="/review" aria-current="page">' in page
+    assert f'{icon("inbox")}Review queue<span class="chip count mono">4</span>' in page
+    assert "<h2>Resolved</h2>" not in page
+
+    rows = page.split("<tbody data-enter-rows>")[1].split("</tbody>")[0].split("</tr>")[:-1]
+    expected = [("buy_tote_and_mug", "fail", "claimed done, DB disagrees"),     # worst reason first
+                ("empty_cart", "fail", "claimed done, DB disagrees"),
+                ("cancel_latest_order", "warn", "fault fired, then failed"),
+                ("set_cart_quantity", "warn", "never graded")]
+    assert len(rows) == len(expected)
+    for row, (task, kind, reason) in zip(rows, expected):
+        assert f">{task}</a>" in row and f'<span class="chip chip-{kind}">{reason}</span>' in row, task
+        assert f'<td><a class="mono" href="/runs/{rid}">#{rid}</a></td>' in row
+        assert '<form class="row" method="post" action="/review/resolve">' in row
+    assert "buy_blue_shirt" not in page and "buy_socks_x3" not in page
+
+    tote, cart, fault, skipped = rows
+    assert '<td class="mono">cart_empty</td>' in cart and "cart is empty" in cart   # failing checks only
+    assert f'href="/runs/{rid}?tab=trace#trace-empty_cart--clean-t0"' in cart
+    assert f'href="/runs/{rid}?tab=trace#trace-cancel_latest_order--fault_error_on_checkout-t0"' in fault
+    assert '<td class="mono">—</td>' in skipped and '<td class="muted">—</td>' in skipped
+    # the link lands: the Trace tab carries that anchor
+    assert 'id="trace-empty_cart--clean-t0"' in client.get(f"/runs/{rid}?tab=trace").text
+    # every other page carries the same count
+    assert f'{icon("inbox")}Review queue<span class="chip count mono">4</span>' in client.get("/").text
+
+
+def test_resolving_moves_an_item_to_resolved(tmp_path):
+    store, tenant, rid, client = _review_setup(tmp_path)
+    form = {"run_id": rid, "task": "empty_cart", "condition": "clean", "trial": 0}
+    r = client.post("/review/resolve", data={**form, "verdict": "instrument"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/review"
+
+    page = client.get("/review").text
+    waiting, resolved = page.split("<h2>Resolved</h2>")
+    assert ">empty_cart</a>" not in waiting and waiting.count('action="/review/resolve"') == 3
+    assert ">empty_cart</a>" in resolved and '<span class="chip">grader or instrument issue</span>' in resolved
+    assert 'action="/review/resolve"' not in resolved
+    assert f'{icon("inbox")}Review queue<span class="chip count mono">3</span>' in page
+    assert store.reviews(tenant)[(rid, "empty_cart", "clean", 0)][0] == "instrument"
+
+    # a verdict outside the four, or a trial that isn't in the queue: 404, nothing stored
+    for bad in ({**form, "verdict": "meh"},
+                {**form, "task": "buy_blue_shirt", "verdict": "ok"},     # passed
+                {**form, "task": "buy_socks_x3", "verdict": "ok"}):     # ran out of steps
+        assert client.post("/review/resolve", data=bad).status_code == 404, bad
+    assert len(store.reviews(tenant)) == 1
+
+    for task, condition in (("buy_tote_and_mug", "fault_error_on_checkout"),
+                            ("cancel_latest_order", "fault_error_on_checkout"),
+                            ("set_cart_quantity", "clean")):
+        client.post("/review/resolve", data={**form, "task": task, "condition": condition,
+                                             "verdict": "site_fault"})
+    page = client.get("/review").text
+    assert "Nothing to review" in page and "Every flagged trial has a verdict." in page
+    assert page.split("<h2>Resolved</h2>")[1].split("<tbody data-enter-rows>")[1].count("<tr>") == 4
+    assert 'Review queue<span class="chip count' not in page
+
+
+def test_review_queue_is_per_tenant(tmp_path):
+    store = _store(tmp_path)
+    a, _ = store.create_tenant("a", "A", "a@x.com", "pw")
+    b, _ = store.create_tenant("b", "B", "b@x.com", "pw")
+    rb = store.record_run(b, agent="llm", conditions="clean", trials=1, planned=1, passed=0,
+                          trial_records=[_rec("empty_cart", "failed", final="cart is empty")])
+    client = _login(_client(store), "a@x.com")
+    page = client.get("/review").text
+    assert "empty_cart" not in page and "Nothing to review" in page and "per-trial records" in page
+
+    # A's own run 1 exists too, but B's item isn't in A's file: resolving it is a 404
+    ra = store.record_run(a, agent="llm", conditions="clean", trials=1, planned=1, passed=1,
+                          trial_records=[_rec("buy_blue_shirt", "passed")])
+    assert ra == rb == 1
+    item = {"run_id": rb, "task": "empty_cart", "condition": "clean", "trial": 0}
+    assert client.post("/review/resolve", data={**item, "verdict": "ok"}).status_code == 404
+    assert store.reviews(a) == {} and store.reviews(b) == {}
+    assert "empty_cart" not in client.get("/review").text
+
+    # B sees its own item and resolves it; the verdict lands in B's file only
+    client.post("/logout")
+    _login(client, "b@x.com")
+    assert ">empty_cart</a>" in client.get("/review").text
+    client.post("/review/resolve", data={**item, "verdict": "agent_error"})
+    assert list(store.reviews(b)) == [(rb, "empty_cart", "clean", 0)] and store.reviews(a) == {}
