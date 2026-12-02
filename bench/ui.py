@@ -29,7 +29,7 @@ def esc(value: object) -> str:
     return escape(str(value), quote=True)
 
 
-def document(title: str, body: str, *, assets: str = "inline") -> str:
+def document(title: str, body: str, *, assets: str = "inline", extra_head: str = "") -> str:
     """
     A full HTML page. assets="inline" embeds tokens.css + motion.js (a self-contained
     file that works offline, e.g. the report); assets="linked" references
@@ -44,7 +44,7 @@ def document(title: str, body: str, *, assets: str = "inline") -> str:
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{esc(title)}</title>{head}</head><body>{body}</body></html>"
+        f"<title>{esc(title)}</title>{head}{extra_head}</head><body>{body}</body></html>"
     )
 
 

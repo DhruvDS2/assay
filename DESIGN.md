@@ -193,6 +193,8 @@ Density: head and body pad 16/22px, blocks 16px apart, each section's `.label` s
 
 **Form** (login): `.field` > `<label for>` + `.input` (`--control-h-lg`, 36px); error = `.input[aria-invalid="true"]` + `.form-error` with the alert icon, inline under the field. The submit is a full-width light pill at the same 36px.
 
+**New run form** (`/runs/new`): the same `.field`s, plus `fieldset.field` + `<legend>` for a group (no border; the legend styled like a label) and `.check-grid` of `.check` labels (a checkbox and its mono task id, `accent-color: --text`). Under it, the cost rule in `.muted` and a `.form-error` when the server refuses the run. While a dashboard run is in progress, Runs shows a card (a `warn` chip with the job's status) and the page carries `<meta http-equiv="refresh" content="5">` until the run lands: an HTML refresh, no JS.
+
 ## Python side
 
 - `bench.ui.document(title, body, assets="inline"|"linked")`: the full page. `inline` embeds tokens.css + motion.js (self-contained report); `linked` points at `/design/tokens.css` and `/design/motion.js` (the dashboard serves the `design/` directory there).

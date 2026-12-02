@@ -692,3 +692,90 @@ def test_review_queue_is_per_tenant(tmp_path):
     assert ">empty_cart</a>" in client.get("/review").text
     client.post("/review/resolve", data={**item, "verdict": "agent_error"})
     assert list(store.reviews(b)) == [(rb, "empty_cart", "clean", 0)] and store.reviews(a) == {}
+
+
+# ------------------------------------------------- new run, started from the dashboard
+
+
+def _form(agent="oracle", tasks=("empty_cart",), conditions="clean", trials=1):
+    return {"agent": agent, "tasks": list(tasks), "conditions": conditions, "trials": trials}
+
+
+def test_new_run_needs_login(tmp_path):
+    client = _client(_store(tmp_path))
+    for r in (client.get("/runs/new", follow_redirects=False),
+              client.post("/runs/new", data=_form(), follow_redirects=False)):
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+def test_new_run_form_lists_agents_tasks_and_the_budget(tmp_path):
+    store = _store(tmp_path)
+    store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _login(_client(store))
+    assert 'href="/runs/new">New run</a>' in client.get("/").text        # the way in, on Runs
+    page = client.get("/runs/new").text                                   # not read as run id "new"
+    _assert_shell(page, "acme")
+    assert page.count('type="checkbox" name="tasks"') == 10
+    assert 'value="oracle"' in page and 'value="haiku"' in page and 'value="opus"' in page
+    assert "$5.00" in page
+
+
+def test_a_dashboard_run_executes_and_lands_on_runs(tmp_path):
+    """The free oracle, one cell: the background job runs, records the run in the
+    tenant's own DB, and the Runs page lists it (TestClient waits for the job)."""
+    store = _store(tmp_path)
+    tenant, _ = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _login(_client(store))
+    r = client.post("/runs/new", data=_form(tasks=("empty_cart", "buy_blue_shirt")), follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    [run] = store.list_runs(tenant)
+    assert (run.agent, run.passed, run.planned, run.conditions) == ("oracle (scripted)", 2, 2, "clean")
+    [job] = store.jobs(tenant)
+    assert job["status"] == "done" and job["run_id"] == run.id and job["finished_at"]
+    page = client.get("/").text
+    assert "oracle (scripted)" in page and "100.0%" in page
+    assert 'http-equiv="refresh"' not in page                       # nothing in progress
+    assert store.trial_records(tenant, run.id)[0]["checks"]          # the cases tab has trials
+
+
+def test_a_run_over_budget_or_malformed_is_refused_before_anything_runs(tmp_path):
+    store = _store(tmp_path)
+    tenant, _ = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    client = _login(_client(store))
+    from bench.jobs import validate
+    spec, _ = validate("opus", ["empty_cart", "buy_blue_shirt"], "full", 3)
+    assert spec.estimate_usd == pytest.approx(4.8)                    # 60 trials x $0.08: just allowed
+    for data, why in [(_form(agent="opus", tasks=("empty_cart", "buy_blue_shirt", "buy_socks_x3"),
+                             conditions="full", trials=3), "over the $5.00 budget"),
+                      (_form(tasks=()), "Pick at least one task"),
+                      (_form(tasks=("no_such_task",)), "Unknown task"),
+                      (_form(trials=4), "Trials must be 1 to 3")]:
+        r = client.post("/runs/new", data=data)
+        assert r.status_code == 400 and why in r.text, why
+    assert store.jobs(tenant) == [] and store.list_runs(tenant) == []
+
+
+def test_one_run_at_a_time_and_the_runs_page_refreshes_while_it_runs(tmp_path):
+    store = _store(tmp_path)
+    tenant, _ = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    app = create_control_app(store, secret_key="test-key")
+    client = _login(TestClient(app))
+    from bench.jobs import JobSpec
+    job_id = store.create_job(tenant, JobSpec("haiku", ("empty_cart",), "clean", 1))
+    app.state.live_jobs.add(("acme", job_id))                         # as if mid-run
+    page = client.get("/").text
+    assert 'http-equiv="refresh" content="5"' in page and "queued" in page and "Run #1 from the dashboard" in page
+    r = client.post("/runs/new", data=_form())
+    assert r.status_code == 400 and "already in progress" in r.text
+    app.state.live_jobs.clear()                                       # a restart: the row is stale
+    page = client.get("/").text
+    assert "interrupted" in page and 'http-equiv="refresh"' not in page
+    assert client.post("/runs/new", data=_form(), follow_redirects=False).status_code == 303
+
+
+def test_a_dashboard_run_lands_only_in_its_own_tenant(tmp_path):
+    store = _store(tmp_path)
+    acme, _ = store.create_tenant("acme", "Acme", "ops@acme.com", "pw")
+    globex, _ = store.create_tenant("globex", "Globex", "it@globex.com", "pw2")
+    _login(_client(store)).post("/runs/new", data=_form())
+    assert len(store.list_runs(acme)) == 1 and store.list_runs(globex) == [] and store.jobs(globex) == []

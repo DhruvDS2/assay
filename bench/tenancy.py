@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Form, Request
+from fastapi import BackgroundTasks, FastAPI, Form, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -49,7 +49,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.db import connect, hash_password, verify_password
 from bench import report as report_ui   # render_summary / render_timeline: read at call time
+from bench import jobs as runner
 from bench import ui
+from bench.tasks import TASKS
 from bench.view import run_view
 
 CONTROL_SCHEMA = """
@@ -87,6 +89,19 @@ CREATE TABLE IF NOT EXISTS reviews (
   verdict       TEXT NOT NULL,
   resolved_at   TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (run_id, task, condition, trial)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id            INTEGER PRIMARY KEY,
+  agent         TEXT NOT NULL,
+  tasks         TEXT NOT NULL,
+  conditions    TEXT NOT NULL,
+  trials        INTEGER NOT NULL,
+  estimate_usd  REAL NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'queued',
+  run_id        INTEGER,
+  error         TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at   TEXT
 );
 """
 
@@ -342,6 +357,40 @@ class TenantStore:
             conn.close()
         return json.loads(r["trial_records"]) if r and r["trial_records"] is not None else None
 
+    # -- runs started from the dashboard (bench.jobs), in the tenant's own runs DB
+
+    def create_job(self, tenant: Tenant, spec) -> int:
+        conn = self._runs(tenant.slug)
+        try:
+            cur = conn.execute("INSERT INTO jobs (agent, tasks, conditions, trials, estimate_usd) "
+                               "VALUES (?, ?, ?, ?, ?)", (spec.agent, ",".join(spec.tasks),
+                                                          spec.conditions, spec.trials, spec.estimate_usd))
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+
+    def update_job(self, tenant: Tenant, job_id: int, *, status: str, run_id: Optional[int] = None,
+                   error: Optional[str] = None) -> None:
+        done = status in ("done", "failed")
+        conn = self._runs(tenant.slug)
+        try:
+            conn.execute("UPDATE jobs SET status = ?, run_id = ?, error = ?, finished_at = "
+                         "CASE WHEN ? THEN datetime('now') END WHERE id = ?",
+                         (status, run_id, error, done, job_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def jobs(self, tenant: Tenant, limit: int = 5) -> list[dict]:
+        """The newest dashboard-started runs, newest first."""
+        conn = self._runs(tenant.slug)
+        try:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        finally:
+            conn.close()
+        return [dict(r) for r in rows]
+
     def runs_with_records(self, tenant: Tenant) -> list[tuple[Run, list[dict]]]:
         """Every run in this tenant's DB that carries per-trial records, newest first."""
         conn = self._runs(tenant.slug)
@@ -400,8 +449,8 @@ def _logo() -> str:
     return ui.icon("logo", cls="brand-mark")
 
 
-def _page(title: str, body: str) -> str:
-    return ui.document(f"{title} · Assay", body, assets="linked")
+def _page(title: str, body: str, head: str = "") -> str:
+    return ui.document(f"{title} · Assay", body, assets="linked", extra_head=head)
 
 
 def _when(created_at: str) -> str:
@@ -441,7 +490,7 @@ def _empty(title: str, text: str, *, icon: str = "", action: str = "") -> str:
 
 
 def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[str, str]],
-           main: str, active: str = "runs", actions: str = "", pending: int = 0) -> str:
+           main: str, active: str = "runs", actions: str = "", pending: int = 0, head: str = "") -> str:
     """Sidebar + top bar around `main`. crumbs: (label, href); the last is the current page.
     Matrix links to the latest run with structured results; pages that don't exist yet
     are disabled. Counts are real and shown only when non-zero: Runs counts runs, Review
@@ -482,7 +531,7 @@ def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[st
         '</div></header>'
         f'<main class="main">{main}</main></div></div>'
     )
-    return _page(title, body)
+    return _page(title, body, head)
 
 
 def _heading(title: str, sub: str) -> str:
@@ -518,14 +567,39 @@ def _login_html(error: str = "", email: str = "") -> str:
 # -- runs list
 
 
-def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0) -> str:
+def _job_card(jobs: list[dict], live: set) -> str:
+    """The run in progress (the page refreshes itself until it lands), or the last one
+    that failed or was cut off by a restart. Empty when there's nothing to say."""
+    job = jobs[0] if jobs else None
+    if not job or job["status"] == "done":
+        return ""
+    label = runner.AGENTS.get(job["agent"], (job["agent"],))[0]
+    what = (f'<span class="mono">{esc(label)}</span> · {len(job["tasks"].split(","))} task(s) · '
+            f'{esc(job["conditions"])} · {job["trials"]} trial(s) · est. {_usd(job["estimate_usd"])}')
+    if job["id"] in live:
+        chip, text = ui.chip("warn", job["status"]), "Started from the dashboard; this page refreshes until it lands."
+    elif job["status"] == "failed":
+        chip, text = ui.chip("fail", "failed"), esc(job["error"] or "")
+    else:
+        chip, text = ui.chip("neutral", "interrupted"), "The dashboard restarted while this run was in progress."
+    return (f'<div class="card" data-enter><div class="card-head"><div class="row">{chip}'
+            f'<span>Run #{job["id"]} from the dashboard</span></div></div>'
+            f'<div class="card-body stack-md"><p>{what}</p><p class="muted">{text}</p></div></div>')
+
+
+def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0, jobs: Optional[list[dict]] = None,
+               live: Optional[set] = None) -> str:
     heading = _heading("Runs", f"{esc(tenant.name)} · every run graded by SQL against its own database. "
                                "Newest first; Δ compares each run with the one before it.")
+    jobs, live = jobs or [], live or set()
+    heading += _job_card(jobs, live)
+    refresh = '<meta http-equiv="refresh" content="5">' if any(j["id"] in live for j in jobs) else ""
+    new_run = '<a class="btn btn-primary" href="/runs/new">New run</a>'
     if not runs:
         table = _empty(
             "No runs yet",
-            "Push one from CI with <code>python -m bench eval --push-url &lt;this dashboard&gt; "
-            "--push-key &lt;your API key&gt;</code>, or set <code>push-url</code> on the GitHub Action.",
+            "Start one with <b>New run</b>, or push one from CI with <code>python -m bench eval "
+            "--push-url &lt;this dashboard&gt; --push-key &lt;your API key&gt;</code>.",
             icon="runs")
     else:
         rows = []
@@ -555,7 +629,43 @@ def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0) -> str:
             f'<tbody data-enter-rows>{"".join(rows)}</tbody></table></div></div>'
         )
     return _shell(tenant, runs, title="Runs", crumbs=[("Runs", "/")], main=heading + table,
-                  pending=pending)
+                  pending=pending, actions=new_run, head=refresh)
+
+
+# -- new run (bench.jobs)
+
+
+def _new_run_html(tenant: Tenant, runs: list[Run], pending: int, *, error: str = "",
+                  form: Optional[dict] = None) -> str:
+    form = form or {"agent": "oracle", "tasks": [t.id for t in TASKS], "conditions": "clean", "trials": 1}
+    agents = "".join(
+        f'<option value="{k}"{" selected" if k == form["agent"] else ""}>{esc(label)} · '
+        f'{"free" if usd == 0 else f"≈ ${usd:.3f}/trial"}</option>'
+        for k, (label, _, _, usd) in runner.AGENTS.items())
+    tasks = "".join(
+        f'<label class="check"><input type="checkbox" name="tasks" value="{t.id}"'
+        f'{" checked" if t.id in form["tasks"] else ""}><span class="mono">{t.id}</span></label>'
+        for t in TASKS)
+    conds = "".join(f'<option value="{k}"{" selected" if k == form["conditions"] else ""}>'
+                    f'{k} · {n} condition{"s" if n > 1 else ""}</option>' for k, n in runner.CONDITIONS.items())
+    err = f'<p class="form-error" role="alert">{ui.icon("alert")}{esc(error)}</p>' if error else ""
+    body = (
+        _heading("New run", "Run an agent across the matrix from here. Each trial gets a fresh database "
+                            "and the SQL checks grade it; the run lands on Runs when it finishes.")
+        + '<form class="card" method="post" action="/runs/new" data-enter><div class="card-body stack-lg">'
+        f'<div class="field"><label for="agent">Agent</label><select class="input" id="agent" name="agent">{agents}</select></div>'
+        f'<fieldset class="field"><legend>Tasks</legend><div class="check-grid">{tasks}</div></fieldset>'
+        '<div class="row">'
+        f'<div class="field"><label for="conditions">Conditions</label><select class="input" id="conditions" name="conditions">{conds}</select></div>'
+        f'<div class="field"><label for="trials">Trials per cell</label><input class="input" id="trials" name="trials" '
+        f'type="number" min="1" max="{runner.MAX_TRIALS}" value="{int(form["trials"])}"></div></div>'
+        f'<p class="muted">Cost = tasks × conditions × trials × the agent\'s price per trial. A run estimated '
+        f'over {_usd(runner.budget_usd())} is refused here (run it from the CLI instead), and one run at a time.</p>'
+        f'{err}<div class="row"><button class="btn btn-primary" type="submit">Start run</button>'
+        '<a class="btn" href="/">Cancel</a></div></div></form>'
+    )
+    return _shell(tenant, runs, title="New run", crumbs=[("Runs", "/"), ("New run", "/runs/new")],
+                  main=body, pending=pending)
 
 
 # -- run detail
@@ -861,6 +971,7 @@ def _error_html(tenant: Optional[Tenant], runs: list[Run], status: int, pending:
 def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key=secret_key)
+    app.state.live_jobs = set()     # (tenant slug, job id) running in this process right now
 
     def current_tenant(request: Request) -> Optional[Tenant]:
         tid = request.session.get("tenant_id")
@@ -934,7 +1045,45 @@ def create_control_app(store: TenantStore, secret_key: str = "dev-only-secret"):
         tenant = current_tenant(request)
         if not tenant:
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(_runs_html(tenant, store.list_runs(tenant), pending(tenant)))
+        return HTMLResponse(_runs_html(tenant, store.list_runs(tenant), pending(tenant),
+                                       store.jobs(tenant), live(tenant)))
+
+    def live(tenant: Tenant) -> set:
+        """This tenant's job ids running in this process (a row left 'running' by a restart isn't)."""
+        return {jid for slug, jid in app.state.live_jobs if slug == tenant.slug}
+
+    def run_job(tenant: Tenant, job_id: int, spec) -> None:
+        app.state.live_jobs.add((tenant.slug, job_id))
+        try:
+            runner.execute(store, tenant, job_id, spec)
+        finally:
+            app.state.live_jobs.discard((tenant.slug, job_id))
+
+    # Registered before /runs/{run_id}, which would otherwise read "new" as a run id.
+    @app.get("/runs/new", response_class=HTMLResponse)
+    def new_run_form(request: Request):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        return HTMLResponse(_new_run_html(tenant, store.list_runs(tenant), pending(tenant)))
+
+    @app.post("/runs/new")
+    def new_run(request: Request, background: BackgroundTasks, agent: str = Form(...),
+                tasks: list[str] = Form([]), conditions: str = Form(...), trials: int = Form(...)):
+        tenant = current_tenant(request)
+        if not tenant:
+            return RedirectResponse("/login", status_code=303)
+        spec, error = runner.validate(agent, tasks, conditions, trials)
+        if spec and live(tenant):
+            spec, error = None, "A run is already in progress. Wait for it to land on Runs."
+        if not spec:
+            form = {"agent": agent, "tasks": tasks, "conditions": conditions, "trials": trials}
+            return HTMLResponse(_new_run_html(tenant, store.list_runs(tenant), pending(tenant),
+                                              error=error, form=form), status_code=400)
+        job_id = store.create_job(tenant, spec)
+        app.state.live_jobs.add((tenant.slug, job_id))   # live from now, so a double submit is refused
+        background.add_task(run_job, tenant, job_id, spec)
+        return RedirectResponse("/", status_code=303)
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     def run_page(request: Request, run_id: int, tab: str = "summary"):

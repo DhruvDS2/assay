@@ -322,3 +322,10 @@ tr.is-link:has(a:focus-visible) { outline: var(--focus-w) solid var(--text); out
 .input:focus-visible { outline: var(--focus-w) solid var(--text); outline-offset: 1px; border-color: var(--text); }
 .input[aria-invalid="true"] { border-color: var(--fail); }
 .form-error { display: flex; align-items: center; gap: var(--s-2); color: var(--fail); font-size: var(--fs-small); }
+
+/* New run form: a fieldset that reads like a .field, and a grid of task checkboxes. */
+fieldset.field { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset.field legend { font-size: var(--fs-small); color: var(--text-2); font-weight: 500; padding: 0; margin-bottom: var(--s-1); }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--s-2) var(--s-4); }
+.check { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-small); color: var(--text); }
+.check input { accent-color: var(--text); width: var(--icon); height: var(--icon); margin: 0; }
