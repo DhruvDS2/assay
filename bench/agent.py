@@ -34,6 +34,13 @@ from typing import Callable, Optional, Protocol, Sequence, runtime_checkable
 from urllib.parse import urlsplit
 
 
+# Step budget for one run, and how often the same action on an unchanged page counts
+# as a loop. A real agent that hasn't finished in 15 actions is lost, and every extra
+# step is a paid model call.
+MAX_STEPS = 15
+LOOP_REPEATS = 3
+
+
 # --------------------------------------------------------------------- vocabulary
 
 
@@ -90,7 +97,7 @@ class Transcript:
 
     instruction: str
     steps: tuple[Step, ...] = field(default_factory=tuple)
-    stopped_reason: str = ""          # "stopped" | "max_steps" | agent's own note
+    stopped_reason: str = ""          # "max_steps" | "loop" | the agent's own stop note
     final_url: str = ""
     usage: Optional[dict] = None      # {model, input_tokens, output_tokens} if the brain metered it
 
@@ -171,12 +178,14 @@ async def run(
     browser: Browser,
     policy: Policy,
     *,
-    max_steps: int = 25,
+    max_steps: int = MAX_STEPS,
 ) -> Transcript:
     """
     Run the agent to completion and return its transcript.
 
-    Completion means the policy emits `stop`, or `max_steps` is reached. Either
+    Completion means the policy emits `stop`, `max_steps` is reached, or the agent
+    loops: the same action on the same target, from an unchanged page, for the
+    LOOP_REPEATS-th time (stopped_reason "loop"; the repeat is not executed). Any
     way this returns normally — a finished agent, right or wrong, is not an
     error. Agent mistakes are recorded on their step; only infra failures
     (anything other than `AgentActionError`) propagate.
@@ -184,12 +193,20 @@ async def run(
     steps: list[Step] = []
     reason = "max_steps"
     filled: dict[str, str] = {}      # typed on the current page; a click or goto loads a new one
+    repeats: dict[tuple, int] = {}   # (kind, target, url, page text) -> times chosen
     for i in range(max_steps):
         obs = await _observe(browser, filled)
         action = policy.decide(instruction, obs, tuple(steps))
         if action.kind == "stop":
             steps.append(Step(i, obs, action))
             reason = action.note or "stopped"
+            break
+        key = (action.kind, action.target, obs.url, obs.text)
+        repeats[key] = repeats.get(key, 0) + 1
+        if repeats[key] >= LOOP_REPEATS:
+            steps.append(Step(i, obs, action, f"loop: {action.kind} {action.target!r} chosen "
+                                              f"{LOOP_REPEATS}x on an unchanged page"))
+            reason = "loop"
             break
         error: Optional[str] = None
         try:
@@ -251,6 +268,7 @@ class _Form:
     fields: dict[str, str]              # name -> default value (hidden, number, textarea)
     ids: dict[str, str]                # id  -> name (so #id selectors resolve)
     buttons: list[str]                 # visible submit-button labels
+    controls: list[tuple[str, str, str]] = field(default_factory=list)  # (role, name, id) a user can type in
 
 
 @dataclass
@@ -290,6 +308,9 @@ class _PageModel(HTMLParser):
             itype = a.get("type", "")
             if tag == "input" and itype in ("submit", "button", "image"):
                 self._form.buttons.append(a.get("value", ""))
+            elif name and itype != "hidden":
+                role = _ROLES.get(itype, "textbox") if tag == "input" else "textbox"
+                self._form.controls.append((role, name, a.get("id", "")))
             if tag == "textarea":
                 self._capture = []          # textarea body is its default value
         elif tag == "button" and self._form is not None:
@@ -317,7 +338,9 @@ class _PageModel(HTMLParser):
             self._capture = None
 
 
+_ROLES = {"number": "spinbutton", "password": "password", "checkbox": "checkbox", "radio": "radio"}
 _TAG_RE = re.compile(r"<[^>]+>")
+_NOT_SHOWN_RE = re.compile(r"<(style|script)\b.*?</\1>", re.S | re.I)
 _WS_RE = re.compile(r"\s+")
 
 
@@ -506,7 +529,7 @@ class TestClientBrowser:
 # ------------------------------------------------------------- run.py integration
 
 
-def testclient_run_fn(policy_for: Callable[[object], Policy], *, max_steps: int = 25):
+def testclient_run_fn(policy_for: Callable[[object], Policy], *, max_steps: int = MAX_STEPS):
     """
     Build a bench/run.py `RunFn` that drives `agent.run` over a TestClientBrowser.
 
@@ -588,23 +611,34 @@ _ACT_TOOL = {
 }
 
 
-def _affordances(html: str) -> str:
-    """Render a page's links, buttons, and fields — the things an agent can act on."""
+def _page_text(html: str) -> str:
+    """What a person reads on the page: the visible text without <style>/<script>."""
+    return visible_text(_NOT_SHOWN_RE.sub(" ", html))
+
+
+def _affordances(html: str, filled: Sequence[tuple[str, str]] = ()) -> str:
+    """The page's interactive elements, one per line: role, visible label, and the id
+    to act on (a link's href, a field's #id). A field shows its current value, or what
+    the agent typed into it on this page."""
     page = _PageModel.parse(html)
-    lines: list[str] = []
-    if page.links:
-        lines.append("Links (click with text=<label>, or goto the path):")
-        for lk in page.links:
-            lines.append(f"  - {lk.text!r} -> {lk.href}")
-    for i, form in enumerate(page.forms):
-        lines.append(f"Form -> {form.action}")
-        for name, default in form.fields.items():
-            ids = [fid for fid, nm in form.ids.items() if nm == name]
-            sel = f"#{ids[0]}" if ids else f"name={name}"
-            lines.append(f"    field {sel} (name={name!r}, current={default!r})")
-        for b in form.buttons:
-            if b:
-                lines.append(f"    button {b!r} (click with text={b})")
+    lines = [f'link "{lk.text}" -> {lk.href}' for lk in page.links]
+    for form in page.forms:
+        typed = {}
+        for sel, val in filled:
+            name = form.ids.get(sel[1:]) if sel.startswith("#") else (_attr(sel, "name") or sel)
+            if name:
+                typed[name] = val
+        lines.append(f"form {form.action}:")
+        for role, name, fid in form.controls:
+            label = re.search(rf'<label\b[^>]*\bfor="{re.escape(fid)}"[^>]*>(.*?)</label>', html, re.S) if fid else None
+            line = f"  {role}" + (f' "{visible_text(label.group(1))}"' if label else "") \
+                + (f" #{fid}" if fid else f" name={name}")
+            if name in typed:
+                line += f" = {typed[name]!r} (typed)"
+            elif form.fields.get(name):
+                line += f" = {form.fields[name]!r}"
+            lines.append(line)
+        lines += [f'  button "{b}"' for b in form.buttons if b]
     return "\n".join(lines) if lines else "(no actionable elements on this page)"
 
 
@@ -619,16 +653,23 @@ class LLMPolicy:
     answers but answers badly returns a normal action: a wrong answer is the
     flakiness we measure, never a retry.
 
-    `usage` adds up the API's own token counts over every `decide` call
-    ({model, input_tokens, output_tokens}). It stays None until a response reports
-    usage, so a trial's cost is metered, never estimated.
+    The request puts everything that is fixed for a run first (tools, system prompt,
+    then the task) and marks the task block for prompt caching, so after the first
+    call those ~1.1K tokens are billed as cache reads. The page and the history come
+    after the breakpoint.
+
+    `usage` adds up the API's own token counts over every `decide` call ({model,
+    input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens})
+    and logs each call in `calls` as [input, output, cache_read, cache_write].
+    `input_tokens` is the uncached remainder only, as the API reports it. It stays None
+    until a response reports usage, so a trial's cost is metered, never estimated.
     """
 
     def __init__(
         self,
         *,
         model: str = "claude-opus-4-8",
-        max_history: int = 8,
+        max_history: int = 3,
         max_tokens: int = 1024,
         client: object = None,
     ) -> None:
@@ -643,14 +684,17 @@ class LLMPolicy:
         self.usage: Optional[dict] = None
 
     def decide(self, instruction, observation, history) -> Action:
-        prompt = self._prompt(instruction, observation, history)
         msg = self._client.messages.create(
             model=self._model,
             max_tokens=self._max_tokens,
             system=_LLM_SYSTEM,
             tools=[_ACT_TOOL],
             tool_choice={"type": "any"},     # it must act; `act` is the only tool
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": f"TASK: {instruction}",
+                 "cache_control": {"type": "ephemeral"}},       # end of the per-run fixed prefix
+                {"type": "text", "text": self._prompt(observation, history)},
+            ]}],
         )
         self._meter(getattr(msg, "usage", None))
         for block in msg.content:
@@ -659,30 +703,36 @@ class LLMPolicy:
         # No tool call (e.g. a refusal): a finished-but-unhelpful turn, not infra.
         return Action.stop("model returned no action")
 
+    _USAGE = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
     def _meter(self, u) -> None:
         if u is None:
             return
         if self.usage is None:
-            self.usage = {"model": self._model, "input_tokens": 0, "output_tokens": 0}
-        self.usage["input_tokens"] += getattr(u, "input_tokens", 0) or 0
-        self.usage["output_tokens"] += getattr(u, "output_tokens", 0) or 0
+            self.usage = {"model": self._model, **dict.fromkeys(self._USAGE, 0), "calls": []}
+        call = [getattr(u, k, 0) or 0 for k in self._USAGE]
+        for k, n in zip(self._USAGE, call):
+            self.usage[k] += n
+        self.usage["calls"].append(call)
 
-    def _prompt(self, instruction, observation, history) -> str:
-        recent = history[-self._max_history:]
-        hist = "\n".join(
-            f"  {s.index}: {s.action.kind} {s.action.target!r} {s.action.value!r}"
-            + (f"  -> ERROR: {s.error}" if s.error else "")
-            for s in recent
-        ) or "  (nothing yet)"
-        typed = "\n".join(f"  {sel} = {val!r}" for sel, val in observation.filled)
+    def _prompt(self, observation, history) -> str:
+        """The part that changes every call: the page and a short history (the last
+        `max_history` steps in full, earlier ones as one line)."""
+        full = history[-self._max_history:] if self._max_history else ()
+        earlier = history[:len(history) - len(full)]
+        hist = []
+        if earlier:
+            hist.append(f"  steps {earlier[0].index}-{earlier[-1].index}: " + ", ".join(
+                f"{s.action.kind} {s.action.target}" + (" (error)" if s.error else "") for s in earlier))
+        hist += [f"  {s.index}: {s.action.kind} {s.action.target!r}"
+                 + (f" {s.action.value!r}" if s.action.value else "")
+                 + (f"  # {s.action.note}" if s.action.note else "")
+                 + (f"  -> ERROR: {s.error}" if s.error else "") for s in full]
         return (
-            f"TASK: {instruction}\n\n"
             f"CURRENT URL: {observation.url}\n\n"
-            f"PAGE TEXT:\n{observation.text}\n\n"
-            f"ACTIONABLE ELEMENTS:\n{_affordances(observation.html)}\n\n"
-            + (f"TYPED INTO FIELDS ON THIS PAGE (shown in the boxes, not yet submitted):\n{typed}\n\n"
-               if typed else "")
-            + f"HISTORY:\n{hist}\n\n"
+            f"PAGE TEXT:\n{_page_text(observation.html)}\n\n"
+            f"ELEMENTS:\n{_affordances(observation.html, observation.filled)}\n\n"
+            f"HISTORY:\n{chr(10).join(hist) or '  (nothing yet)'}\n\n"
             "Choose the next action."
         )
 
@@ -690,16 +740,12 @@ class LLMPolicy:
     def _to_action(inp: dict) -> Action:
         kind = inp.get("kind", "stop")
         target, value, note = inp.get("target", ""), inp.get("value", ""), inp.get("note", "")
-        if kind == "goto":
-            return Action.goto(target)
-        if kind == "fill":
-            return Action.fill(target, value)
-        if kind == "click":
-            return Action.click(target)
+        if kind in ("goto", "fill", "click"):      # keep its reason: the history shows it
+            return Action(kind, target=target, value=value if kind == "fill" else "", note=note)
         return Action.stop(note)
 
 
-def llm_run_fn(*, model: str = "claude-opus-4-8", max_steps: int = 25):
+def llm_run_fn(*, model: str = "claude-opus-4-8", max_steps: int = MAX_STEPS):
     """
     A bench/run.py `RunFn` that drives an `LLMPolicy` against the app composed for
     the cell's condition — mutated AND faulty. A fresh policy and browser per case;

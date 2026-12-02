@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import AsyncIterator, Callable, Optional, Protocol
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from bench.agent import AgentActionError, Browser, Policy, run as _agent_run
+from bench.agent import MAX_STEPS, AgentActionError, Browser, Policy, run as _agent_run
 from bench.model import Case
 
 SOLARI_BASE_URL = os.environ.get("SOLARI_BASE_URL", "https://api.getsolari.com")
@@ -155,7 +155,7 @@ def solari_run_fn(
     *,
     provisioner: Provisioner,
     browser_factory: BrowserFactory,
-    max_steps: int = 25,
+    max_steps: int = MAX_STEPS,
 ):
     """Build a `bench.run.RunFn` driving the agent on Solari, leaving the final state
     in `case.db_path` for the local grader.

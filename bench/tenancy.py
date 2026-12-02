@@ -677,8 +677,8 @@ def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
 
 def _review_reason(trial: dict) -> Optional[int]:
     """Index into REVIEW_REASONS, or None when the SQL grade explains the trial: it
-    passed, or it failed by running out of steps with no fault in play."""
-    if trial["status"] == "failed" and trial["final"] != "max_steps":
+    passed, or it failed by running out of steps (or looping) with no fault in play."""
+    if trial["status"] == "failed" and trial["final"] not in ("max_steps", "loop"):
         return 0       # the agent stopped on its own, so it believed it was done
     if trial["status"] == "failed" and trial["fault_fired"]:
         return 1       # was it the fault or the agent?

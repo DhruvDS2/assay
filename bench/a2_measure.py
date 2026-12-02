@@ -92,7 +92,7 @@ class HardenedLLMPolicy(HardenedPolicy):
         max_rounds: int = 1,
         llm_model: str = "claude-opus-4-8",
         client: object = None,
-        max_history: int = 8,
+        max_history: int = 3,
         max_tokens: int = 1024,
     ) -> None:
         base: Policy = LLMPolicy(

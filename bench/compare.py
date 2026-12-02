@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from bench.run import RunSummary
 
 # USD per million (input, output) tokens. Source: Anthropic pricing as of 2026-11.
+# Prompt caching (5-minute TTL): a cache write bills 1.25x the input rate, a cache read
+# 0.1x; the API's input_tokens is only the uncached remainder.
+CACHE_WRITE, CACHE_READ = 1.25, 0.10
 # Haiku 5.5's rate is the one for prompts up to 100K tokens (an agent turn is one page).
 PRICES: dict[str, tuple[float, float]] = {
     "claude-opus-4-8": (5.00, 25.00),
@@ -43,7 +46,9 @@ def trial_cost(record: dict) -> Optional[float]:
     price = PRICES.get(usage.get("model")) if usage else None
     if price is None:
         return None
-    return (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1_000_000
+    inp = (usage["input_tokens"] + CACHE_WRITE * usage.get("cache_creation_input_tokens", 0)
+           + CACHE_READ * usage.get("cache_read_input_tokens", 0))
+    return (inp * price[0] + usage["output_tokens"] * price[1]) / 1_000_000
 
 
 def run_cost(trials: Iterable[dict]) -> Optional[float]:

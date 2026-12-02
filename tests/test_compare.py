@@ -203,7 +203,9 @@ def test_model_reaches_the_factory_and_usage_prices_each_trial(tmp_path):
 
     [haiku] = _load(tmp_path / "r.tests.test_compare-fake_llm_agent-claude-haiku-5-5.trace.jsonl")
     [opus] = _load(tmp_path / "r.tests.test_compare-fake_llm_agent.trace.jsonl")
-    assert haiku["usage"] == {"model": "claude-haiku-5-5", "input_tokens": 200, "output_tokens": 40}
+    assert haiku["usage"] == {"model": "claude-haiku-5-5", "input_tokens": 200, "output_tokens": 40,
+                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                              "calls": [[100, 20, 0, 0], [100, 20, 0, 0]]}
     assert opus["usage"]["model"] == "claude-opus-4-8"
     assert trial_cost(haiku) == pytest.approx((200 * 0.10 + 40 * 0.50) / 1e6)
     assert trial_cost(opus) == pytest.approx((200 * 5 + 40 * 25) / 1e6)
@@ -218,8 +220,15 @@ def test_hardened_policy_exposes_its_brains_usage(seed, tmp_path):
     t = asyncio.run(run(case.task.instruction("http://shop"),
                         TestClientBrowser(_compose_app(case.db_path, CLEAN)), policy, max_steps=40))
     assert t.usage == policy.usage == {"model": "claude-haiku-5-5", "input_tokens": 100,
-                                       "output_tokens": 20}
+                                       "output_tokens": 20, "cache_read_input_tokens": 0,
+                                       "cache_creation_input_tokens": 0, "calls": [[100, 20, 0, 0]]}
     assert t.trace()["usage"] == t.usage
+
+
+def test_cached_tokens_are_priced_as_cache_reads_and_writes():
+    rec = {"usage": {"model": "claude-opus-4-8", "input_tokens": 600, "output_tokens": 100,
+                     "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 1_100}}
+    assert trial_cost(rec) == pytest.approx((600 * 5 + 10_000 * 0.5 + 1_100 * 6.25 + 100 * 25) / 1e6)
 
 
 def test_cost_is_none_when_nothing_was_metered():

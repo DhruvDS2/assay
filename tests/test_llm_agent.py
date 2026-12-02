@@ -75,6 +75,11 @@ def _act(kind, target="", value="", note=""):
 OBS = Observation(url="http://shop/", html="<html></html>", text="")
 
 
+def _sent(call) -> str:
+    """The user prompt a request carried, its text blocks joined."""
+    return "\n".join(b["text"] for b in call["messages"][0]["content"])
+
+
 @pytest.mark.parametrize("kind,target,value", [
     ("goto", "/cart", ""),
     ("click", "text=Add to cart", ""),
@@ -104,7 +109,10 @@ def test_it_forces_a_tool_call_and_sends_the_task():
     sent = client.messages.calls[0]
     assert sent["tool_choice"] == {"type": "any"}          # it must act
     assert [t["name"] for t in sent["tools"]] == ["act"]
-    assert "buy the blue shirt" in sent["messages"][0]["content"]
+    task, page = sent["messages"][0]["content"]
+    assert task["text"] == "TASK: buy the blue shirt"        # the fixed part comes first...
+    assert task["cache_control"] == {"type": "ephemeral"}     # ...and is the cache breakpoint
+    assert "cache_control" not in page and "buy the blue shirt" not in page["text"]
 
 
 def test_affordances_lists_buttons_and_fields(shop):
@@ -154,8 +162,8 @@ def test_the_model_sees_what_it_typed_until_the_page_changes(seed, tmp_path):
     browser = TestClientBrowser(create_app(case.db_path))
     import asyncio
     asyncio.run(run(EMPTY_CART.instruction("http://shop"), browser, LLMPolicy(client=client)))
-    prompts = [c["messages"][0]["content"] for c in client.messages.calls]
-    assert "TYPED INTO FIELDS" not in prompts[1]                 # nothing typed yet
-    assert "#email = 'alice@example.com'" in prompts[2]          # after the first fill
-    assert "#password = 'password123'" in prompts[3]
-    assert "TYPED INTO FIELDS" not in prompts[4]                 # logging in loaded a new page
+    prompts = [_sent(c) for c in client.messages.calls]
+    assert "(typed)" not in prompts[1]                                       # nothing typed yet
+    assert "textbox \"Email\" #email = 'alice@example.com' (typed)" in prompts[2]
+    assert "password \"Password\" #password = 'password123' (typed)" in prompts[3]
+    assert "(typed)" not in prompts[4]                     # logging in loaded a new page

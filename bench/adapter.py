@@ -22,6 +22,8 @@ from __future__ import annotations
 import importlib
 from typing import Callable
 
+from bench.agent import MAX_STEPS
+
 # A RunFn is (case, condition, trial) -> awaitable[Transcript]. Kept as a bare alias
 # so importing this module does not drag in bench.run / app at load time.
 RunFn = Callable
@@ -29,7 +31,7 @@ RunFn = Callable
 BUILTINS: tuple[str, ...] = ("oracle", "hardened", "llm")
 
 
-def policy_run_fn(make_policy: Callable, *, max_steps: int = 25) -> RunFn:
+def policy_run_fn(make_policy: Callable, *, max_steps: int = MAX_STEPS) -> RunFn:
     """
     Turn a per-case `Policy` factory into a `RunFn` that drives it against the shop
     composed for the cell's condition (mutations AND faults). The BYO helper for

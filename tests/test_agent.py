@@ -24,6 +24,7 @@ import pytest
 from app.main import create_app
 from bench.agent import (
     Action,
+    MAX_STEPS,
     AgentActionError,
     Observation,
     ScriptedPolicy,
@@ -212,11 +213,25 @@ def test_stop_ends_the_loop_with_its_reason(tmp_path, seed):
 def test_max_steps_is_honoured(tmp_path, seed):
     case = prepare_case(BUY_BLUE_SHIRT, tmp_path / "wd", seed)
     browser = TestClientBrowser(create_app(case.db_path))
-    # A never-ending policy: keep reloading. The loop must stop at max_steps.
-    policy = ScriptedPolicy([Action.goto("/login")] * 100)
-    transcript = asyncio.run(run("x", browser, policy, max_steps=5))
-    assert transcript.n_steps == 5
+    # A never-ending policy that never repeats itself: only the budget stops it.
+    policy = ScriptedPolicy([Action.goto(f"/login?n={i}") for i in range(100)])
+    transcript = asyncio.run(run("x", browser, policy))
+    assert transcript.n_steps == MAX_STEPS == 15
     assert transcript.stopped_reason == "max_steps"
+
+
+def test_the_same_action_on_an_unchanged_page_ends_the_run_as_a_loop(tmp_path, seed):
+    """The bounce a live agent did: / -> /cart -> / ... with nothing changing. The
+    third time it picks the same move from the same page, the run ends as "loop"."""
+    case = prepare_case(BUY_BLUE_SHIRT, tmp_path / "wd", seed)
+    browser = TestClientBrowser(create_app(case.db_path))
+    login = [Action.goto("/login"), Action.fill("#email", "alice@example.com"),
+             Action.fill("#password", "password123"), Action.click("text=Log in")]
+    policy = ScriptedPolicy(login + [Action.goto("/cart"), Action.goto("/")] * 10)
+    transcript = asyncio.run(run("x", browser, policy))
+    assert transcript.stopped_reason == "loop"
+    assert transcript.n_steps == 4 + 5               # /cart, /, /cart, /, then the 3rd /cart
+    assert "loop" in transcript.steps[-1].error and transcript.trace()["final"] == "loop"
 
 
 # ---------------------------------------------------------------- small surfaces
