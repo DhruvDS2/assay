@@ -31,7 +31,8 @@ ground-truth check works for real on their site.
   - `tasks.py` — the 10 tasks (setup, checks, oracle)
   - `grader.py` — runs every check against a case's database
   - `selfcheck.py` — calibration CLI
-  - `rl_env.py` — Gymnasium env `AssayEnv(task, condition)`: element-index actions, SQL-check reward (docs/rl.md); `rl_random.py` — random baseline
+  - `paths.py` — each task's shortest correct route as page actions → per-task step budgets (shortest + 5, min 15)
+  - `rl_env.py` — Gymnasium env `AssayEnv(task, condition, start_logged_in=False)`: element-index actions, SQL-check reward (docs/rl.md); `rl_random.py` — random baseline
 - **`tests/`** — `test_app.py` (the shop behaves) and `test_ground_truth.py` (the grader tells the truth)
 
 ## Key concepts (map 1:1 to `bench/model.py`)
@@ -79,7 +80,7 @@ tested against a **noop** agent (does nothing, must fail some check).
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"      # add ".[solari]" for v1, ".[rl]" for the Gymnasium env
 
-pytest                        # 357 tests (339 without the rl extra): app, calibration, agents, faults, UI, RL env
+pytest                        # 366 tests (340 without the rl extra): app, calibration, agents, faults, UI, RL env
 python -m bench.selfcheck     # oracle vs noop on every task; must print "calibrated"
 
 # Run the shop yourself:

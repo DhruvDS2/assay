@@ -39,8 +39,9 @@ from pathlib import Path
 from typing import AsyncIterator, Callable, Optional, Protocol
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from bench.agent import MAX_STEPS, AgentActionError, Browser, Policy, run as _agent_run
+from bench.agent import AgentActionError, Browser, Policy, run as _agent_run
 from bench.model import Case
+from bench.paths import step_budget
 
 SOLARI_BASE_URL = os.environ.get("SOLARI_BASE_URL", "https://api.getsolari.com")
 SHOP_PORT = int(os.environ.get("GT_SHOP_PORT", "8000"))
@@ -155,7 +156,7 @@ def solari_run_fn(
     *,
     provisioner: Provisioner,
     browser_factory: BrowserFactory,
-    max_steps: int = MAX_STEPS,
+    max_steps: Optional[int] = None,
 ):
     """Build a `bench.run.RunFn` driving the agent on Solari, leaving the final state
     in `case.db_path` for the local grader.
@@ -175,7 +176,7 @@ def solari_run_fn(
         ) as base_url:
             instruction = case.task.instruction(base_url)
             async with browser_factory.open(base_url) as browser:
-                return await _agent_run(instruction, browser, policy_for(case), max_steps=max_steps)
+                return await _agent_run(instruction, browser, policy_for(case), max_steps=max_steps or step_budget(case.task.id))
 
     return run_fn
 

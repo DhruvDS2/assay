@@ -20,9 +20,7 @@ then only when a case actually runs — resolving the spec never touches the net
 from __future__ import annotations
 
 import importlib
-from typing import Callable
-
-from bench.agent import MAX_STEPS
+from typing import Callable, Optional
 
 # A RunFn is (case, condition, trial) -> awaitable[Transcript]. Kept as a bare alias
 # so importing this module does not drag in bench.run / app at load time.
@@ -31,7 +29,7 @@ RunFn = Callable
 BUILTINS: tuple[str, ...] = ("oracle", "hardened", "llm")
 
 
-def policy_run_fn(make_policy: Callable, *, max_steps: int = MAX_STEPS) -> RunFn:
+def policy_run_fn(make_policy: Callable, *, max_steps: Optional[int] = None) -> RunFn:
     """
     Turn a per-case `Policy` factory into a `RunFn` that drives it against the shop
     composed for the cell's condition (mutations AND faults). The BYO helper for
@@ -45,12 +43,13 @@ def policy_run_fn(make_policy: Callable, *, max_steps: int = MAX_STEPS) -> RunFn
     instance per run (never shared across cases).
     """
     from bench.agent import TestClientBrowser, run
+    from bench.paths import step_budget
     from bench.run import _compose_app
 
     async def run_fn(case, condition, trial):
         browser = TestClientBrowser(_compose_app(case.db_path, condition))
         instruction = case.task.instruction("http://shop")
-        return await run(instruction, browser, make_policy(case), max_steps=max_steps)
+        return await run(instruction, browser, make_policy(case), max_steps=max_steps or step_budget(case.task.id))
 
     return run_fn
 

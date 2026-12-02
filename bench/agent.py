@@ -529,7 +529,7 @@ class TestClientBrowser:
 # ------------------------------------------------------------- run.py integration
 
 
-def testclient_run_fn(policy_for: Callable[[object], Policy], *, max_steps: int = MAX_STEPS):
+def testclient_run_fn(policy_for: Callable[[object], Policy], *, max_steps: Optional[int] = None):
     """
     Build a bench/run.py `RunFn` that drives `agent.run` over a TestClientBrowser.
 
@@ -538,11 +538,12 @@ def testclient_run_fn(policy_for: Callable[[object], Policy], *, max_steps: int 
     here propagates as an infra failure and is retried; a finished agent returns.
     """
     from app.main import create_app
+    from bench.paths import step_budget
 
     async def run_fn(case, condition, trial) -> Transcript:
         browser = TestClientBrowser(create_app(case.db_path))
         instruction = case.task.instruction("http://shop")
-        return await run(instruction, browser, policy_for(case), max_steps=max_steps)
+        return await run(instruction, browser, policy_for(case), max_steps=max_steps or step_budget(case.task.id))
 
     return run_fn
 
@@ -745,18 +746,19 @@ class LLMPolicy:
         return Action.stop(note)
 
 
-def llm_run_fn(*, model: str = "claude-opus-4-8", max_steps: int = MAX_STEPS):
+def llm_run_fn(*, model: str = "claude-opus-4-8", max_steps: Optional[int] = None):
     """
     A bench/run.py `RunFn` that drives an `LLMPolicy` against the app composed for
     the cell's condition — mutated AND faulty. A fresh policy and browser per case;
     the composed app is what makes the matrix's columns mean something for a real agent.
     """
+    from bench.paths import step_budget
     from bench.run import _compose_app
 
     async def run_fn(case, condition, trial) -> Transcript:
         browser = TestClientBrowser(_compose_app(case.db_path, condition))
         instruction = case.task.instruction("http://shop")
-        return await run(instruction, browser, LLMPolicy(model=model), max_steps=max_steps)
+        return await run(instruction, browser, LLMPolicy(model=model), max_steps=max_steps or step_budget(case.task.id))
 
     return run_fn
 

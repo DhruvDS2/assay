@@ -7,23 +7,10 @@ pytest.importorskip("gymnasium")
 
 from gymnasium.utils.env_checker import check_env  # noqa: E402
 
+from bench.paths import LOGIN, ROUTES, step_budget  # noqa: E402
 from bench.rl_env import MAX_ELEMENTS, AssayEnv  # noqa: E402
 from bench.rl_random import run_random  # noqa: E402
 from bench.tasks import TASKS  # noqa: E402
-
-LOGIN = [("Email", "alice@example.com"), ("Password", "password123"), ("Log in", "")]
-
-# Each task's correct run (what its oracle does through the endpoints), as clicks and
-# typing on the page: one per kind of task.
-ORACLES = {
-    "empty_cart": LOGIN + [("Cart", ""), ("Empty cart", "")],
-    "buy_blue_shirt": LOGIN + [("Blue Oxford Shirt", ""), ("Add to cart", ""), ("Proceed to checkout", ""),
-                               ("Shipping address", "12 Elm St, Austin, TX 78701"), ("Place order", "")],
-    "buy_socks_x3": LOGIN + [("Wool Socks", ""), ("Quantity", "3"), ("Add to cart", ""),
-                             ("Proceed to checkout", ""), ("Shipping address", "400 Main St, Dallas, TX 75201"),
-                             ("Place order", "")],
-    "cancel_latest_order": LOGIN + [("Orders", ""), ("Order #2", ""), ("Cancel order", "")],
-}
 
 
 def act(env, label, text=""):
@@ -47,8 +34,8 @@ def play(env, script):
 def env_for():
     envs = []
 
-    def make(task, condition="clean"):
-        envs.append(AssayEnv(task, condition))
+    def make(task, condition="clean", **kw):
+        envs.append(AssayEnv(task, condition, **kw))
         return envs[-1]
 
     yield make
@@ -60,7 +47,7 @@ def test_reset_gives_an_identical_start_each_time(env_for):
     """Same script, two episodes (the first removes the cart's Black Cap): the second
     starts from the untouched world and sees exactly the same pages and rewards."""
     env = env_for("buy_tote_and_mug")
-    script = LOGIN + [("Cart", ""), ("Remove Black Cap", "")]
+    script = LOGIN + (("Cart", ""), ("Remove Black Cap", ""))
     first = play(env, script)
     second = play(env, script)
     assert first[0] == second[0] and first[1] == second[1]
@@ -68,13 +55,33 @@ def test_reset_gives_an_identical_start_each_time(env_for):
     assert "Black Cap" in first[0][4] and "Black Cap" not in first[0][5]
 
 
-@pytest.mark.parametrize("task", sorted(ORACLES))
-def test_the_oracle_run_through_step_earns_about_plus_one(env_for, task):
-    script = ORACLES[task]
+@pytest.mark.parametrize("task", [t.id for t in TASKS])
+def test_the_oracle_route_through_step_earns_about_plus_one(env_for, task):
+    """Every task's shortest route (bench.paths) passes through the env, so the step
+    budgets built from those routes are real paths."""
+    script = ROUTES[task]
     _, total, terminated, truncated, info = play(env_for(task), script)
     assert terminated and not truncated and info["success"]
     assert all(ok for _, ok, _ in info["checks"])
     assert total == pytest.approx(1 - 0.01 * len(script))
+
+
+def test_start_logged_in_opens_on_the_products_and_skips_the_login_moves(env_for):
+    env = env_for("buy_tote_and_mug", start_logged_in=True)
+    obs, _ = env.reset()
+    assert obs.startswith("URL: /\n") and "Log out" in obs and env.reset()[0] == obs
+    _, total, terminated, _, info = play(env, ROUTES["buy_tote_and_mug"][len(LOGIN):])
+    assert terminated and info["success"]
+    assert total == pytest.approx(1 - 0.01 * (len(ROUTES["buy_tote_and_mug"]) - len(LOGIN)))
+
+
+def test_step_budgets_are_the_shortest_path_plus_five_never_under_15(env_for):
+    assert step_budget("buy_tote_and_mug") == 1 + 12 + 5          # the LLM agent: goto first
+    assert step_budget("reorder_older_order") == 1 + 15 + 5
+    assert step_budget("empty_cart") == 15 and step_budget("a customer's task") == 15
+    assert env_for("reorder_older_order").max_steps == 15 + 5     # RL: from the login page
+    assert env_for("reorder_older_order", start_logged_in=True).max_steps == 12 + 5
+    assert env_for("empty_cart", max_steps=7).max_steps == 7
 
 
 @pytest.mark.parametrize("task", [t.id for t in TASKS])
@@ -92,7 +99,7 @@ def test_doing_nothing_earns_at_most_zero(env_for, task):
 def test_a_side_effect_ends_the_episode_with_the_penalty(env_for):
     """Cancelling the older order is irreversible: -0.5 now, and the named check says why."""
     _, total, terminated, _, info = play(env_for("cancel_latest_order"),
-                                         LOGIN + [("Orders", ""), ("Order #1", ""), ("Cancel order", "")])
+                                         LOGIN + (("Orders", ""), ("Order #1", ""), ("Cancel order", "")))
     assert terminated and info["side_effect"] and not info.get("success")
     assert dict((n, ok) for n, ok, _ in info["checks"])["older_order_untouched"] is False
     assert total == pytest.approx(-0.5 - 0.01 * 6)

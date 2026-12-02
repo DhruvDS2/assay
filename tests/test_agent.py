@@ -220,6 +220,18 @@ def test_max_steps_is_honoured(tmp_path, seed):
     assert transcript.stopped_reason == "max_steps"
 
 
+def test_runners_give_each_task_its_step_budget(tmp_path, seed):
+    """Tote + mug's shortest path is 13 moves, so its runs get 13 + 5 steps, not 15."""
+    from bench.paths import step_budget
+    from bench.tasks import BUY_TOTE_AND_MUG
+
+    case = prepare_case(BUY_TOTE_AND_MUG, tmp_path / "wd", seed)
+    endless = testclient_run_fn(lambda c: ScriptedPolicy([Action.goto(f"/login?n={i}") for i in range(100)]))
+    transcript = asyncio.run(endless(case, None, 0))
+    assert transcript.n_steps == step_budget("buy_tote_and_mug") == 18
+    assert transcript.stopped_reason == "max_steps"
+
+
 def test_the_same_action_on_an_unchanged_page_ends_the_run_as_a_loop(tmp_path, seed):
     """The bounce a live agent did: / -> /cart -> / ... with nothing changing. The
     third time it picks the same move from the same page, the run ends as "loop"."""

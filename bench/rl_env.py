@@ -14,10 +14,10 @@ into reward. Spec in docs/rl.md.
                fails (an extra order, the wrong record changed). info["checks"] holds the
                named check results after every step.
   terminated   every check passed, or a side effect landed (it can't be undone)
-  truncated    max_steps reached
+  truncated    max_steps reached (default: the task's shortest path + 5, at least 15)
 
     pip install -e ".[rl]"
-    env = AssayEnv("empty_cart", "clean")
+    env = AssayEnv("empty_cart", "clean", start_logged_in=True)
     obs, info = env.reset()                 # info["instruction"] is the goal in English
 """
 
@@ -39,8 +39,9 @@ from bench.compare import _double_action
 from bench.env import build_seed, prepare_case
 from bench.grader import grade
 from bench.model import Task
+from bench.paths import step_budget
 from bench.run import Condition, _compose_app, full_conditions
-from bench.tasks import TASKS
+from bench.tasks import ALICE, TASKS
 
 STEP_COST, SUCCESS, SIDE_EFFECT = 0.01, 1.0, -0.5
 MAX_ELEMENTS = 64                                      # the action index space; pages have far fewer
@@ -79,11 +80,16 @@ def page_elements(html: str) -> list[Element]:
 class AssayEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, task: Task | str, condition: Condition | str = "clean", max_steps: int = 15):
+    def __init__(self, task: Task | str, condition: Condition | str = "clean",
+                 max_steps: Optional[int] = None, start_logged_in: bool = False):
+        """`start_logged_in` skips the login form (the episode opens on the product list),
+        so training spends its steps on the task. `max_steps` defaults to the task's
+        shortest path from that start plus 5, at least 15 (bench.paths)."""
         self.task = task if isinstance(task, Task) else next(t for t in TASKS if t.id == task)
         conds = {c.name: c for c in full_conditions()}
         self.condition = condition if isinstance(condition, Condition) else conds[condition]
-        self.max_steps = max_steps
+        self.start_logged_in = start_logged_in
+        self.max_steps = max_steps or step_budget(self.task.id, start="logged_in" if start_logged_in else "login")
         self.action_space = spaces.Tuple((spaces.Discrete(MAX_ELEMENTS),
                                           spaces.Text(256, min_length=0, charset=_TEXT)))
         self.observation_space = spaces.Text(100_000, min_length=0, charset=_TEXT)
@@ -107,6 +113,10 @@ class AssayEnv(gym.Env):
         self._browser = TestClientBrowser(_compose_app(self._case.db_path, self.condition))
         self._steps = 0
         self._load(lambda: self._browser._get("/"))             # the front door: the login page
+        if self.start_logged_in:                                 # log in through the form, unscored
+            login = next(f for f in _PageModel.parse(self._browser._html).forms if f.action == "/login")
+            self._browser._pending.update(email=ALICE[0], password=ALICE[1])
+            self._load(lambda: self._browser._submit(login))
         return self._obs(), {"instruction": self.task.instruction("http://shop"),
                              "task": self.task.id, "condition": self.condition.name}
 
