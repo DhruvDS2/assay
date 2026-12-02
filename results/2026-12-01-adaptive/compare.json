@@ -1,0 +1,62 @@
+[
+  {
+    "agent": "hardened Opus (claude-opus-4-8)",
+    "planned": 192,
+    "attempted": 192,
+    "skipped": 0,
+    "passed": 129,
+    "pass_rate": 0.671875,
+    "pass_rate_attempted": 0.671875,
+    "reliable_cells": 74,
+    "cells": 100,
+    "recovered": 25,
+    "fired": 41,
+    "recovery_rate": 0.6097560975609756,
+    "recovery": {
+      "fault_500_after_commit": {
+        "recovered": 13,
+        "fired": 13
+      },
+      "fault_500_before_commit": {
+        "recovered": 8,
+        "fired": 15
+      },
+      "fault_session_expiry": {
+        "recovered": 4,
+        "fired": 13
+      }
+    },
+    "double_actions": 0,
+    "cost_usd": 13.027134
+  },
+  {
+    "agent": "hardened Haiku (claude-haiku-5-5)",
+    "planned": 300,
+    "attempted": 300,
+    "skipped": 0,
+    "passed": 195,
+    "pass_rate": 0.65,
+    "pass_rate_attempted": 0.65,
+    "reliable_cells": 55,
+    "cells": 100,
+    "recovered": 26,
+    "fired": 42,
+    "recovery_rate": 0.6190476190476191,
+    "recovery": {
+      "fault_500_after_commit": {
+        "recovered": 13,
+        "fired": 15
+      },
+      "fault_500_before_commit": {
+        "recovered": 9,
+        "fired": 16
+      },
+      "fault_session_expiry": {
+        "recovered": 4,
+        "fired": 11
+      }
+    },
+    "double_actions": 0,
+    "cost_usd": 0.37028462
+  }
+]

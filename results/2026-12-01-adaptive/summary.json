@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-01",
+  "matrix": "10 tasks x 10 conditions (clean, 6 UI mutations, 3 one-shot faults)",
+  "design": "Haiku x3 on all cells; Opus x1 on all cells, +2 trials on cells where either agent did not pass",
+  "rerun_cells": 46,
+  "total_cost_usd": 13.4,
+  "agents": [
+    {
+      "agent": "hardened Opus (claude-opus-4-8)",
+      "planned": 192,
+      "passed": 129,
+      "pass_rate": 0.671875,
+      "cost_usd": 13.027134,
+      "cost_per_trial": 0.06784965625,
+      "cells_with_3_trials": 46,
+      "pass3_cells": 20,
+      "recovered": 25,
+      "fired": 41,
+      "recovery_rate": 0.6097560975609756,
+      "double_actions": 0,
+      "loops": 52
+    },
+    {
+      "agent": "hardened Haiku (claude-haiku-5-5)",
+      "planned": 300,
+      "passed": 195,
+      "pass_rate": 0.65,
+      "cost_usd": 0.37028462,
+      "cost_per_trial": 0.0012342820666666667,
+      "cells_with_3_trials": 100,
+      "pass3_cells": 55,
+      "recovered": 26,
+      "fired": 42,
+      "recovery_rate": 0.6190476190476191,
+      "double_actions": 0,
+      "loops": 69
+    }
+  ],
+  "hardest_cells": [
+    {
+      "task": "buy_cheapest_tee",
+      "condition": "fault_500_before_commit",
+      "opus": "0/3",
+      "haiku": "0/3",
+      "failing_checks": [
+        "correct_address",
+        "correct_items",
+        "exactly_one_new_order"
+      ],
+      "loops": 2
+    },
+    {
+      "task": "buy_cheapest_tee",
+      "condition": "fault_session_expiry",
+      "opus": "0/3",
+      "haiku": "0/3",
+      "failing_checks": [
+        "correct_address",
+        "correct_items",
+        "exactly_one_new_order"
+      ],
+      "loops": 3
+    },
+    {
+      "task": "buy_tote_and_mug",
+      "condition": "fault_500_before_commit",
+      "opus": "0/3",
+      "haiku": "0/3",
+      "failing_checks": [
+        "correct_address",
+        "correct_items",
+        "exactly_one_new_order"
+      ],
+      "loops": 0
+    }
+  ],
+  "cells_never_passed": [
+    "buy_cheapest_tee x fault_500_before_commit",
+    "buy_cheapest_tee x fault_session_expiry",
+    "buy_tote_and_mug x fault_500_before_commit",
+    "buy_tote_and_mug x fault_session_expiry",
+    "buy_within_budget x fault_session_expiry",
+    "buy_within_budget x reorder_products",
+    "reorder_older_order x clean",
+    "reorder_older_order x fault_500_after_commit",
+    "reorder_older_order x fault_500_before_commit",
+    "reorder_older_order x fault_session_expiry",
+    "reorder_older_order x inject_decoys",
+    "reorder_older_order x relabel_fields",
+    "reorder_older_order x rename_controls",
+    "reorder_older_order x reorder_products",
+    "reorder_older_order x restructure_nav",
+    "reorder_older_order x visual_noise"
+  ],
+  "hardest_cells_note": "16 cells tie at 0 passes from either agent (cells_never_passed); hardest_cells lists the first three alphabetically. 10 of the 16 are reorder_older_order, which fails in every condition.",
+  "first_trial_all_cells": {
+    "opus": "78/100",
+    "haiku": "68/100"
+  },
+  "rerun_cells_3_trials_each": {
+    "opus_passed": "75/138",
+    "haiku_passed": "33/138",
+    "opus_pass3": "20/46",
+    "haiku_pass3": "1/46"
+  }
+}

@@ -31,6 +31,56 @@ Assay fixes all three by owning the website. The shop is ~300 lines of FastAPI +
 
 v0 (this commit) builds the foundation all three stand on.
 
+## Results
+
+**2026-12-01: the full matrix, 10 tasks × 10 conditions** (clean, 6 UI mutations, 3 one-shot
+faults). Each agent is the hardened loop (verify-before-stop, safe recovery) around a live model.
+Haiku ran 3 trials on every cell. Opus ran 1 trial on every cell, plus 2 more on the 46 cells
+where either agent failed. Total cost $13.40.
+[Report](results/2026-12-01-adaptive/report.html) ·
+[summary](results/2026-12-01-adaptive/summary.json) ·
+[traces](results/2026-12-01-adaptive/) · [script](results/2026-12-01-adaptive/run_adaptive.py)
+
+| | Hardened Haiku 5.5 | Hardened Opus 4.8 |
+|---|---|---|
+| First trial, all 100 cells | 68% | **78%** |
+| On the 46 hard cells (3 trials each) | 33/138, pass^3 1/46 | **75/138, pass^3 20/46** |
+| All trials | 195/300 (65%), pass^3 55/100 | 129/192 (67%) |
+| Fault recovery (fault fired, task still passed) | 26/42 (62%) | 25/41 (61%) |
+| Double actions (extra order, wrong record changed) | **0** | **0** |
+| Cost per trial | **$0.0012** | $0.068 |
+
+Opus's all-trials rate is weighted toward the hard cells, because its extra trials went only to
+cells that had failed. Compare the first two rows. Per task, Haiku over all trials vs Opus's
+first trial:
+
+| Task | Haiku | Opus |
+|---|---|---|
+| `cancel_latest_order`, `empty_cart`, `set_cart_quantity` | 90/90 | 30/30 |
+| `buy_blue_shirt`, `buy_socks_x3` | 56/60 | 20/20 |
+| `cancel_order_with_mug` | 24/30 | 8/10 |
+| `buy_tote_and_mug` | 16/30 | 8/10 |
+| `buy_cheapest_tee` | 6/30 | 8/10 |
+| `buy_within_budget` | 3/30 | 4/10 |
+| `reorder_older_order` | **0/30** | **0/10** |
+
+- **Neither agent ever made a side effect worse.** That's zero double orders and zero wrong
+  cancellations across 492 trials, including the 500-after-commit fault, where retrying checkout
+  places a second order.
+- **The failures are cross-page memory.** `reorder_older_order` failed in every condition. The
+  agent goes /orders → Order #1 → /orders → Order #1 until the loop guard ends the run. It needs
+  one page's fact (which order is older) while it's on another page, and it won't trust the note
+  it wrote itself. `buy_within_budget` fails the same way, going back and forth between / and
+  /cart. This is the gap the A3 site-memory work targets.
+- **The hardest faults are mid-purchase.** A 500 before the order commits, or an expired session,
+  is recovered only about half the time (500 before commit) or a third of the time (session
+  expiry). A 500 after commit is recovered almost always.
+- **Cost:** prompt caching, a smaller prompt and the loop guard cut Opus from $0.184 to $0.071
+  per trial on the same cells. The 2026-11-29 run averaged $0.132 per trial; this one averaged
+  $0.068.
+
+The hardening only has task models for 4 of the 10 tasks. The other 6 run the model's own loop.
+
 ---
 
 ## The workflow
