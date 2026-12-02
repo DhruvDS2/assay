@@ -127,7 +127,7 @@ def _total(x: dict) -> str:
 
 
 def _matrix(view: dict) -> str:
-    head = "".join(f'<th class="label" scope="col" title="{esc(v["description"])}">{esc(v["name"])}</th>'
+    head = "".join(f'<th class="variant" scope="col" title="{esc(v["description"])}">{esc(v["name"])}</th>'
                    for v in view["variants"])
     rows = "".join(
         f'<tr><th class="task" scope="row">{esc(r["task"])}</th>'
@@ -200,7 +200,7 @@ def _panel(cell: dict) -> str:
     if not trials:
         return (f'<template id="panel-{esc(cell["id"])}">{head}'
                 '<p class="muted">No trials ran in this cell.</p></template>')
-    chips = " ".join(chip(_TRIAL_CHIP.get(t["status"], "neutral"), f"t{t['trial']} {t['status']}")
+    chips = "".join(chip(_TRIAL_CHIP.get(t["status"], "neutral"), f"t{t['trial']} {t['status']}")
                      for t in trials)
     focus = next((t for t in trials if t["status"] == "failed"), trials[-1])
     trace = render_timeline(focus["steps"]) if focus["steps"] else '<p class="muted">No steps recorded.</p>'
@@ -210,7 +210,7 @@ def _panel(cell: dict) -> str:
               f'{icon("play")}Open replay</a>' if focus.get("replay")
               else '<div class="replay-empty">replay not recorded</div>')
     return (
-        f'<template id="panel-{esc(cell["id"])}">{head}<div>{chips}</div>'
+        f'<template id="panel-{esc(cell["id"])}">{head}<div class="row">{chips}</div>'
         f'<section><h3 class="label">Checks · trial t{focus["trial"]}</h3>{_checks(focus)}</section>'
         f'<section><h3 class="label">Trace</h3>{trace}</section>'
         f'<section><h3 class="label">Replay</h3>{replay}</section></template>'

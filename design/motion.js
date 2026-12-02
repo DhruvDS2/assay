@@ -12,9 +12,9 @@
   function px(name) { return parseFloat(token(name)) || 0; }
 
   // Enter: fade + rise, staggered per section ([data-enter]) and per row inside
-  // a [data-enter-rows] container. transform/opacity only.
+  // a [data-enter-rows] container. transform/opacity only; ease-out so nothing waits.
   function enter() {
-    var ease = token("--ease"), dur = ms("--dur-enter"), rise = px("--rise");
+    var ease = token("--ease-out"), dur = ms("--dur-enter"), rise = px("--rise");
     var sectionGap = ms("--stagger-section"), rowGap = ms("--stagger-row");
     var sections = document.querySelectorAll("[data-enter]");
     sections.forEach(function (el, i) {
@@ -63,9 +63,18 @@
       if (!drawer || !body) return;
       var current = null, opener = null, seq = 0;
 
+      // Clone the cell's panel in; its blocks (heading, verdicts, checks, trace,
+      // replay) rise in one after another, so the eye lands on the verdict first.
       function fill(id) {
         var tpl = document.getElementById("panel-" + id);
         body.replaceChildren(tpl ? tpl.content.cloneNode(true) : document.createTextNode(""));
+        var ease = token("--ease-out"), dur = ms("--dur-drawer"), rise = px("--rise-swap"), gap = ms("--stagger-row");
+        Array.prototype.forEach.call(body.children, function (el, i) {
+          el.animate(
+            [{ opacity: 0, transform: "translateY(" + rise + "px)" }, { opacity: 1, transform: "none" }],
+            { duration: dur, delay: Math.min(i, 4) * gap, easing: ease, fill: "both" }
+          );
+        });
       }
       function select(btn) {
         host.querySelectorAll("[data-cell]").forEach(function (b) {
@@ -88,13 +97,11 @@
           body.classList.add("is-swapping");          // out: fade + rise
           setTimeout(function () {
             if (mine !== seq) return;                  // a later click won
-            fill(id);
-            body.style.transition = "none";            // jump below, then rise in
-            body.style.transform = "translateY(" + px("--rise-swap") + "px)";
+            fill(id);                                  // in: the blocks stagger up
+            body.style.transition = "none";            // so the body itself snaps back
+            body.classList.remove("is-swapping");
             void body.offsetWidth;
             body.style.transition = "";
-            body.classList.remove("is-swapping");
-            body.style.transform = "";
           }, ms("--dur-swap"));
         }
         current = id;
@@ -104,7 +111,7 @@
         select(null);
         current = null;
         drawer.setAttribute("inert", "");
-        setTimeout(function () { if (current === null) drawer.hidden = true; }, ms("--dur-drawer"));
+        setTimeout(function () { if (current === null) drawer.hidden = true; }, ms("--dur-drawer-out"));
         if (opener) opener.focus();
       }
 
