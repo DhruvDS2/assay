@@ -65,11 +65,15 @@ class Action:
 
 @dataclass(frozen=True)
 class Observation:
-    """What the agent sees before it decides: the page, as URL + HTML + text."""
+    """What the agent sees before it decides: the page, as URL + HTML + text, plus
+    what it has typed into this page's fields. A real browser shows typed text in the
+    box, but neither the served HTML nor a DOM dump (`page.content()`) carries it, so
+    the loop tracks it: without it the agent sees an empty field and types it again."""
 
     url: str
     html: str
     text: str
+    filled: tuple[tuple[str, str], ...] = ()     # (selector, value) typed since the page loaded
 
 
 @dataclass(frozen=True)
@@ -145,9 +149,10 @@ class Policy(Protocol):
 # ------------------------------------------------------------------------ the loop
 
 
-async def _observe(browser: Browser) -> Observation:
+async def _observe(browser: Browser, filled: dict[str, str]) -> Observation:
     html = await browser.content()
-    return Observation(url=browser.url, html=html, text=visible_text(html))
+    return Observation(url=browser.url, html=html, text=visible_text(html),
+                       filled=tuple(filled.items()))
 
 
 async def _execute(browser: Browser, action: Action) -> None:
@@ -178,8 +183,9 @@ async def run(
     """
     steps: list[Step] = []
     reason = "max_steps"
+    filled: dict[str, str] = {}      # typed on the current page; a click or goto loads a new one
     for i in range(max_steps):
-        obs = await _observe(browser)
+        obs = await _observe(browser, filled)
         action = policy.decide(instruction, obs, tuple(steps))
         if action.kind == "stop":
             steps.append(Step(i, obs, action))
@@ -190,6 +196,11 @@ async def run(
             await _execute(browser, action)
         except AgentActionError as e:   # a mistake — record it, keep going
             error = str(e)
+        else:
+            if action.kind == "fill":
+                filled[action.target] = action.value
+            else:
+                filled = {}
         steps.append(Step(i, obs, action, error))
     usage = getattr(policy, "usage", None)    # a metered brain (LLMPolicy) reports its tokens
     return Transcript(
@@ -663,12 +674,15 @@ class LLMPolicy:
             + (f"  -> ERROR: {s.error}" if s.error else "")
             for s in recent
         ) or "  (nothing yet)"
+        typed = "\n".join(f"  {sel} = {val!r}" for sel, val in observation.filled)
         return (
             f"TASK: {instruction}\n\n"
             f"CURRENT URL: {observation.url}\n\n"
             f"PAGE TEXT:\n{observation.text}\n\n"
             f"ACTIONABLE ELEMENTS:\n{_affordances(observation.html)}\n\n"
-            f"HISTORY:\n{hist}\n\n"
+            + (f"TYPED INTO FIELDS ON THIS PAGE (shown in the boxes, not yet submitted):\n{typed}\n\n"
+               if typed else "")
+            + f"HISTORY:\n{hist}\n\n"
             "Choose the next action."
         )
 

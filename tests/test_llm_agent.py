@@ -138,3 +138,24 @@ def test_scripted_llm_agent_empties_the_cart_end_to_end(seed, tmp_path):
     assert g.passed, [r.name for r in g.results if not r.passed]
     assert transcript.stopped_reason == "cart is empty, bought nothing"
     assert not transcript.mistakes
+
+
+def test_the_model_sees_what_it_typed_until_the_page_changes(seed, tmp_path):
+    """The served HTML never shows typed text, so the loop reports it. Without this the
+    model sees an empty address box after filling it and refills until max_steps."""
+    case = prepare_case(EMPTY_CART, tmp_path / "typed", seed)
+    client = FakeClient([
+        _act("goto", "/login"),
+        _act("fill", "#email", "alice@example.com"),
+        _act("fill", "#password", "password123"),
+        _act("click", "text=Log in"),
+        _act("stop", note="done"),
+    ])
+    browser = TestClientBrowser(create_app(case.db_path))
+    import asyncio
+    asyncio.run(run(EMPTY_CART.instruction("http://shop"), browser, LLMPolicy(client=client)))
+    prompts = [c["messages"][0]["content"] for c in client.messages.calls]
+    assert "TYPED INTO FIELDS" not in prompts[1]                 # nothing typed yet
+    assert "#email = 'alice@example.com'" in prompts[2]          # after the first fill
+    assert "#password = 'password123'" in prompts[3]
+    assert "TYPED INTO FIELDS" not in prompts[4]                 # logging in loaded a new page
