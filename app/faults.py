@@ -29,12 +29,19 @@ atomically, lives with the case's DB (so it is per case, never shared across
 parallel cases, and survives the agent rebuilding its client), and
 `clear_fault_markers` wipes it whenever the case DB is re-copied from the seed.
 
+One more one-shot fault, `slow_load`, is **standalone**: the first product page
+hangs `GT_SLOW_LOAD_MS` (default 3000) before it loads. It joins no condition set
+(`FAULT_NAMES` / `TRANSIENT_FAULT_NAMES` leave it out, so the `faults` and `full`
+matrices are unchanged) and is reached only by name, as condition `fault_slow_load`.
+
 Faults are a separate axis from mutations on purpose: a v3 cell can later carry
 both (a mutated UI *and* a flaky checkout), but the two concerns stay decoupled.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +60,7 @@ class Fault:
     name: str
     description: str
     one_shot: bool = False       # fires on the first matching request of a case only
+    standalone: bool = False     # in no condition set; reached only by name (fault_<name>)
 
 
 FAULTS: dict[str, Fault] = {
@@ -73,11 +81,16 @@ FAULTS: dict[str, Fault] = {
         Fault("session_expiry",
               "the session dies right after the first add-to-cart — log in again, cart intact",
               one_shot=True),
+        Fault("slow_load",
+              "the first product page hangs ~3s before it loads: wait it out, don't double-act",
+              one_shot=True, standalone=True),
     )
 }
 
-FAULT_NAMES: tuple[str, ...] = tuple(n for n, f in FAULTS.items() if not f.one_shot)
-TRANSIENT_FAULT_NAMES: tuple[str, ...] = tuple(n for n, f in FAULTS.items() if f.one_shot)
+FAULT_NAMES: tuple[str, ...] = tuple(
+    n for n, f in FAULTS.items() if not f.one_shot and not f.standalone)
+TRANSIENT_FAULT_NAMES: tuple[str, ...] = tuple(
+    n for n, f in FAULTS.items() if f.one_shot and not f.standalone)
 
 _CANCEL = re.compile(r"/orders/\d+/cancel")
 
@@ -121,6 +134,15 @@ def _is_add_to_cart(request) -> bool:
     return request.method == "POST" and request.url.path == "/cart/add"
 
 
+def _is_product_page(request) -> bool:
+    return request.method == "GET" and request.url.path.startswith("/product/")
+
+
+def slow_load_ms() -> int:
+    """How long `slow_load` hangs, read per request so a test (or a demo) can change it."""
+    return int(os.environ.get("GT_SLOW_LOAD_MS", "3000"))
+
+
 def _server_error():
     return PlainTextResponse("Internal Server Error", status_code=500)
 
@@ -153,6 +175,11 @@ class _FaultMiddleware(BaseHTTPMiddleware):
         headers = request.scope["headers"]
         if self._fires("expire_session", any(k.lower() == b"cookie" for k, _ in headers)):
             request.scope["headers"] = [(k, v) for k, v in headers if k.lower() != b"cookie"]
+
+        # The first product page hangs, then loads normally. Nothing is lost: an agent
+        # that waits sees the page; one that re-clicks just queues a second GET.
+        if self._fires("slow_load", _is_product_page(request)):
+            await asyncio.sleep(slow_load_ms() / 1000)
 
         # 500 before the route runs: nothing is written.
         if (self._fires("error_on_checkout", _is_checkout(request))

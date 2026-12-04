@@ -4,6 +4,10 @@ dashboard server off the request path and recorded straight into the tenant's ru
 (the same record a CLI push makes). Guard rails, because a real agent spends money:
 the estimate is checked against GT_RUN_BUDGET_USD (default $5) before anything runs,
 and a tenant has at most one run in progress.
+
+DEMO_REPLAY=1 (set by `python -m bench.demo serve`) skips the live agent: the job shows
+as running for a moment, then records the demo fixture's real trials as a new run,
+labelled `· replay`. Deterministic and $0; without the variable nothing changes.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -25,6 +30,11 @@ AGENTS: dict[str, tuple[str, str, Optional[str], float]] = {
 }
 CONDITIONS = {"clean": 1, "seven": 7, "faults": 4, "full": 10}     # name -> conditions in the set
 MAX_TRIALS = 3
+REPLAY_DELAY_S = 1.5     # long enough for the job card to visibly show "running"
+
+
+def replaying() -> bool:
+    return os.environ.get("DEMO_REPLAY", "") not in ("", "0")
 
 
 def budget_usd() -> float:
@@ -80,6 +90,8 @@ def execute(store, tenant, job_id: int, spec: JobSpec) -> None:
 
     label, agent_spec, model, _ = AGENTS[spec.agent]
     store.update_job(tenant, job_id, status="running")
+    if replaying():
+        return _replay(store, tenant, job_id)
     try:
         run_fn = resolve_agent(agent_spec, model=model)
         tasks = tuple(t for t in TASKS if t.id in spec.tasks)
@@ -95,6 +107,20 @@ def execute(store, tenant, job_id: int, spec: JobSpec) -> None:
             report_html=render_report(view, title="Assay — agent eval",
                                       subtitle=f"agent={label} · conditions={spec.conditions} · "
                                                f"trials={spec.trials} · started from the dashboard"))
+        store.update_job(tenant, job_id, status="done", run_id=run_id)
+    except Exception as e:   # noqa: BLE001 — recorded for the person who started it
+        store.update_job(tenant, job_id, status="failed", error=f"{type(e).__name__}: {e}")
+
+
+def _replay(store, tenant, job_id: int) -> None:
+    """DEMO_REPLAY: record the demo fixture as a new run instead of calling any agent."""
+    from bench import demo
+
+    try:
+        time.sleep(REPLAY_DELAY_S)
+        run_id = demo.record_fixture_run(
+            store, tenant, agent=f"{demo.AGENT_LABEL} · replay",
+            subtitle=f"{demo.SUBTITLE} · replayed from the fixture (DEMO_REPLAY), no agent was called")
         store.update_job(tenant, job_id, status="done", run_id=run_id)
     except Exception as e:   # noqa: BLE001 — recorded for the person who started it
         store.update_job(tenant, job_id, status="failed", error=f"{type(e).__name__}: {e}")
