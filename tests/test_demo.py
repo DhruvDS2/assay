@@ -58,8 +58,9 @@ def test_the_run_is_real_and_mixed():
     tasks = {t for t, _ in cells}
     conds = {c for _, c in cells}
     assert {(t, c) for t in tasks for c in conds} == set(cells)     # a full grid, no empty cell
-    assert {"clean", "visual_noise", "fault_500_after_commit", "fault_session_expiry"} <= conds
+    assert {"clean", "visual_noise", demo.SLOW, "fault_500_after_commit", "fault_session_expiry"} <= conds
     assert conds & LAYOUT_SHIFTS
+    assert all(r["fault_fired"] for r in records if r["condition"] == demo.SLOW)   # the slow load really hit
     assert all(r["usage"]["model"] == "claude-opus-4-8" for r in records)   # the real agent ran
     # the column order the matrix shows
     order = [c for c in demo.COLUMNS if c in conds]
@@ -134,7 +135,8 @@ def test_record_slow_upserts_the_column_and_never_touches_the_real_fixture(tmp_p
         demo.record_slow("oracle")                         # the real fixture is never written
     copy = tmp_path / "fixture.jsonl"
     shutil.copy(demo.FIXTURE, copy)
-    before = [ln for ln in copy.read_text().splitlines() if ln.strip()]
+    before = [ln for ln in copy.read_text().splitlines()
+              if ln.strip() and json.loads(ln)["condition"] != demo.SLOW]   # the fixture may already hold a slow column
     new = demo.record_slow("oracle", copy)
     assert {r["condition"] for r in new} == {demo.SLOW}
     assert all(r["fault_fired"] is True and r["status"] == "passed" for r in new)
