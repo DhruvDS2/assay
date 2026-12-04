@@ -8,23 +8,26 @@
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   function token(name) { return getComputedStyle(root).getPropertyValue(name).trim(); }
+  function easing() { return token("--ease-out") || "ease-out"; }   // "" would make animate() throw
+  // Web Animations are progressive: a browser without them just shows the final state.
+  function animate(el, frames, opts) { if (el && typeof el.animate === "function") el.animate(frames, opts); }
   function ms(name) { var v = token(name); return v.endsWith("ms") ? parseFloat(v) : parseFloat(v) * 1000 || 0; }
   function px(name) { return parseFloat(token(name)) || 0; }
 
   // Enter: fade + rise, staggered per section ([data-enter]) and per row inside
   // a [data-enter-rows] container. transform/opacity only; ease-out so nothing waits.
   function enter() {
-    var ease = token("--ease-out"), dur = ms("--dur-enter"), rise = px("--rise");
+    var ease = easing(), dur = ms("--dur-enter"), rise = px("--rise");
     var sectionGap = ms("--stagger-section"), rowGap = ms("--stagger-row");
     var sections = document.querySelectorAll("[data-enter]");
     sections.forEach(function (el, i) {
       var delay = Math.min(i, 10) * sectionGap;
-      el.animate(
+      animate(el,
         [{ opacity: 0, transform: "translateY(" + rise + "px)" }, { opacity: 1, transform: "none" }],
         { duration: dur, delay: delay, easing: ease, fill: "both" }
       );
       el.querySelectorAll("[data-enter-rows] > *").forEach(function (row, j) {
-        row.animate(
+        animate(row,
           [{ opacity: 0, transform: "translateY(" + rise / 2 + "px)" }, { opacity: 1, transform: "none" }],
           { duration: dur, delay: delay + Math.min(j, 14) * rowGap, easing: ease, fill: "both" }
         );
@@ -61,16 +64,16 @@
       var drawer = host.querySelector("[data-drawer]");
       var body = host.querySelector("[data-drawer-body]");
       if (!drawer || !body) return;
-      var current = null, opener = null, seq = 0;
+      var current = null, opener = null, pointer = false, seq = 0;
 
       // Clone the cell's panel in; its blocks (heading, verdicts, checks, trace,
       // replay) rise in one after another, so the eye lands on the verdict first.
       function fill(id) {
-        var tpl = document.getElementById("panel-" + id);
-        body.replaceChildren(tpl ? tpl.content.cloneNode(true) : document.createTextNode(""));
-        var ease = token("--ease-out"), dur = ms("--dur-drawer"), rise = px("--rise-swap"), gap = ms("--stagger-row");
+        var tpl = id ? document.getElementById("panel-" + id) : null;
+        body.replaceChildren(tpl && tpl.content ? tpl.content.cloneNode(true) : document.createTextNode(""));
+        var ease = easing(), dur = ms("--dur-drawer"), rise = px("--rise-swap"), gap = ms("--stagger-row");
         Array.prototype.forEach.call(body.children, function (el, i) {
-          el.animate(
+          animate(el,
             [{ opacity: 0, transform: "translateY(" + rise + "px)" }, { opacity: 1, transform: "none" }],
             { duration: dur, delay: Math.min(i, 4) * gap, easing: ease, fill: "both" }
           );
@@ -81,10 +84,12 @@
           b.setAttribute("aria-pressed", b === btn ? "true" : "false");
         });
       }
-      function open(btn) {
+      function open(btn, viaPointer) {
         var id = btn.getAttribute("data-cell");
+        if (!id) return;
         if (id === current) return close();
         opener = btn;
+        pointer = viaPointer;
         select(btn);
         var mine = ++seq;
         if (current === null) {                       // closed -> open
@@ -106,21 +111,32 @@
         }
         current = id;
       }
+      // Keyboard users get focus back on the cell they opened. A pointer user gets the
+      // page back exactly as it was before the click: no focus ring left on the cell.
       function close() {
+        if (current === null) return;
         host.classList.remove("is-open");
         select(null);
         current = null;
         drawer.setAttribute("inert", "");
         setTimeout(function () { if (current === null) drawer.hidden = true; }, ms("--dur-drawer-out"));
-        if (opener) opener.focus();
+        var active = document.activeElement;
+        if (pointer) {
+          if (active && (active === opener || drawer.contains(active))) active.blur();
+        } else if (opener && typeof opener.focus === "function") {
+          opener.focus({ preventScroll: true });
+        }
       }
 
       host.addEventListener("click", function (e) {
-        var btn = e.target.closest("[data-cell]");
-        if (btn && host.contains(btn)) return open(btn);
-        if (e.target.closest("[data-drawer-close]")) close();
+        var target = e.target instanceof Element ? e.target : null;
+        if (!target) return;
+        var btn = target.closest("[data-cell]");
+        if (btn && host.contains(btn)) return open(btn, e.detail > 0);   // detail 0 = Enter/Space
+        if (target.closest("[data-drawer-close]")) close();
       });
-      host.addEventListener("keydown", function (e) {
+      // Esc closes from anywhere on the page, not only while focus is inside the host.
+      document.addEventListener("keydown", function (e) {
         if (e.key === "Escape" && current !== null) close();
       });
     });

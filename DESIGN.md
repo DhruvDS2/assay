@@ -128,7 +128,7 @@ Empty value (unknown, e.g. cost not metered): render `—` with sub "not metered
 </div>
 ```
 
-**Drawer** (Stripe-modal feel, right side, 400px; stacks under the matrix below 1000px). One `<template id="panel-<cell id>">` per cell holds that cell's server-rendered panel; motion.js clones it into the drawer body.
+**Drawer** (Stripe-modal feel, right side, 400px; stacks under the matrix below 1000px; at ≥1400px a fixed 480px sheet under the top bar that pushes the stat cards + matrix left, with compact steps and inline checks, so a 15-step trace fits a 1600×880 viewport unscrolled). The Replay section appears only when a replay was recorded. One `<template id="panel-<cell id>">` per cell holds that cell's server-rendered panel; motion.js clones it into the drawer body.
 ```html
 <div class="drawer-host" data-drawer-host>
   <div class="drawer-main">…matrix card…</div>
@@ -221,10 +221,22 @@ rows: [{task, passed, planned, attempted, skipped,
 variant_totals: [{variant, passed, planned, attempted, skipped}]
 cells: {id: {...cell, description, trials: [{trial, status, fault_fired, final, replay,
         checks: [{name, passed, detail}],
-        steps: [{action, url, target, label?, value?, error?, tone: ok|perturbed|fail}]}]}}
+        fault: name|None, fault_step: i|None, recovery_step: i|None,
+        steps: [{action, url, target, label?, value?, error?, tone: ok|perturbed|fail,
+                 event?: fault|recovery, event_note?}]}]}}
+cells and rows[].cells also carry faults (trials in the cell whose fault fired)
 ```
 
-Cell ids are `<task>--<variant>` (safe for HTML ids). Load saved results with
+Cell ids are `<task>--<variant>` (safe for HTML ids).
+
+Fault/recovery events are inferred only for `fault_*` conditions whose record has
+`fault_fired`. Step urls are the page the agent was on, so a 500 shows as the next
+step's url being the POST target. Fault (⚡): 500/error/drop faults on the first click
+whose next url is `/checkout` (from `/checkout`) or `/orders/N/cancel`; session faults
+on the first step after logging in whose next url is `/login`; `slow_load` on the first
+`/product/` step. Recovery (✓, passed trials only): the earliest of a retry of the same
+label, a visit to `/orders` (or one order), a second "Log in", or for `slow_load` the
+next step; failing those, the last step. Load saved results with
 `bench.view.load_trials(path)`, or `trials_from_summary(summary)` in-process.
 
 ## Polish pass (2026-12, Details references)

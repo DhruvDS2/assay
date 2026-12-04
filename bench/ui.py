@@ -61,6 +61,7 @@ _ICONS = {
     "gear": '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
     "alert": '<path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17h.01"/>',
     "play": '<path d="M8 5.5v13l11-6.5z"/>',
+    "bolt": '<path d="M13 3L4.5 13.5H11L10 21l8.5-10.5H12z"/>',
     "spinner": '<path d="M12 3a9 9 0 1 0 9 9"/>',
     "logo": '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M8 12.5l3 3 5-6"/>',
 }

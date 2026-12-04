@@ -99,17 +99,17 @@ def test_a_failed_cell_shows_its_ground_truth_checks_and_trace(summary, view):
     for r in failed:
         assert (f'<span class="check-name">{esc(r.name)}</span>'
                 f'<span class="check-detail">{esc(r.detail)}</span>') in panel
-    assert panel.count('class="chip chip-') == len(cell.grades)      # one verdict chip per trial
+    assert len(re.findall(r'class="chip chip-\w+">t\d+ ', panel)) == len(cell.grades)  # one verdict chip per trial
     assert panel.count('<li class="step') == len(g.trace["steps"])
     assert esc(g.trace["final"]) in panel                            # the agent's own last word
-    assert "replay not recorded" in panel
+    assert "replay" not in panel.lower()                             # no placeholder when none was recorded
 
 
 def test_timeline_marks_perturbed_and_final_steps(view):
     steps = view["cells"]["buy_blue_shirt--fault_expire_session"]["trials"][0]["steps"]
     ol = render_timeline(steps)
     assert ol.startswith('<ol class="timeline">') and ol.endswith("</ol>")
-    tones = [m or "ok" for m in re.findall(r'<li class="step(?: step-(perturbed|fail))?">', ol)]
+    tones = [m or "ok" for m in re.findall(r'<li class="step(?: step-(perturbed|fail))?(?: step-(?:fault|recovery))?">', ol)]
     assert tones == [s["tone"] for s in steps] and tones[-1] == "fail"
     errors = [s["error"] for s in steps if s.get("error")]
     assert errors and all(f'<p class="step-error">{esc(e)}</p>' in ol for e in errors)
@@ -146,3 +146,17 @@ def test_write_report_keeps_the_eval_call_working(summary, tmp_path):
     assert 'data-cell="buy_blue_shirt--clean"' in render_report(summary, title="t", subtitle="s")
     named = write_report(summary, tmp_path / "n.html", agent="hardened").read_text()
     assert "hardened · full matrix" in named
+
+
+def test_timeline_marks_fault_and_recovery_steps():
+    steps = [{"action": "click", "url": "/checkout", "target": "text=Place order", "label": "Place order",
+              "tone": "ok", "event": "fault", "event_note": "server answered 500 (the order had already committed)"},
+             {"action": "goto", "url": "/checkout", "target": "/orders", "tone": "ok",
+              "event": "recovery", "event_note": "checked /orders instead of re-ordering"},
+             {"action": "goto", "url": "/orders", "target": "/cart", "tone": "ok"}]
+    ol = render_timeline(steps)
+    assert '<li class="step step-fault">' in ol and '<li class="step step-recovery">' in ol
+    assert ol.count('class="step-dot step-mark"') == 2 and ol.count('class="step-note"') == 2
+    assert "server answered 500 (the order had already committed)" in ol
+    assert "checked /orders instead of re-ordering" in ol
+    assert "text=Place order" not in ol                              # redundant selector dropped

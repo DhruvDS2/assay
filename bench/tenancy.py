@@ -477,6 +477,12 @@ def _usd(x: Optional[float], places: int = 2) -> str:
     return DASH if x is None else f"${x:,.{places}f}"
 
 
+def _conditions(text: str) -> str:
+    """A comma-joined condition list, escaped, free to wrap after each comma (one long
+    unbroken token would otherwise widen the runs table and run under the drawer)."""
+    return esc(text).replace(",", ",<wbr>")
+
+
 def _gate_chip(gate: Optional[bool]) -> str:
     if gate is None:
         return f'<span class="muted">{DASH}</span>'
@@ -614,7 +620,7 @@ def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0, jobs: Optional
                 f'<td><a class="mono" href="/runs/{r.id}">#{r.id}</a></td>'
                 f'<td class="mono muted">{_when(r.created_at)}</td>'
                 f'<td class="mono">{esc(r.agent)}</td>'
-                f'<td class="muted">{esc(r.conditions)}</td>'
+                f'<td class="muted cell-wrap">{_conditions(r.conditions)}</td>'
                 f'<td class="num">{_pct(r.pass_rate)}</td>'
                 f'<td class="num">{_delta(r.pass_rate, prev.pass_rate if prev else None)}</td>'
                 f'<td class="num">{DASH if r.attempted is None else r.attempted}/{r.planned}</td>'
@@ -622,7 +628,7 @@ def _runs_html(tenant: Tenant, runs: list[Run], pending: int = 0, jobs: Optional
                 f'<td>{status}</td></tr>'
             )
         table = (
-            '<div class="card" data-enter><div class="matrix-scroll"><table class="table">'
+            '<div class="card" data-enter><div class="matrix-scroll"><table class="table table-runs">'
             '<thead><tr><th>Run</th><th>Date (UTC)</th><th>Agent</th><th>Conditions</th>'
             '<th class="num">Pass rate</th><th class="num">Δ prev</th>'
             '<th class="num">Cases</th><th class="num">Cost</th><th>Status</th></tr></thead>'
@@ -741,7 +747,7 @@ def _cost_tab(view: dict) -> str:
 def _run_html(tenant: Tenant, runs: list[Run], run: Run, report_html: str,
               records: Optional[list[dict]], tab: str, pending: int = 0) -> str:
     gate = f"gate {DASH}" if run.gate_passed is None else _gate_chip(run.gate_passed)
-    sub = (f'<span class="mono">{esc(run.agent)}</span> · {esc(run.conditions)} · '
+    sub = (f'<span class="mono">{esc(run.agent)}</span> · {_conditions(run.conditions)} · '
            f'<span class="mono">{run.trials}</span> trial{"" if run.trials == 1 else "s"} per cell · '
            f'{_when(run.created_at)} UTC · '
            f'<span class="mono">{run.passed}/{run.planned}</span> passed · {gate}')
