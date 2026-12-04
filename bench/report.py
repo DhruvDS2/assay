@@ -69,7 +69,7 @@ def _stats(view: dict) -> str:
     else:
         pts = 100 * view["delta"]
         cls = "delta-up mono" if pts > 0 else "delta-down mono" if pts < 0 else "mono"
-        rate_sub = f'{pp} · <span class="{cls}">{pts:+.1f} pts</span> vs baseline'
+        rate_sub = f'{pp} · <span class="stat-delta"><span class="{cls}">{pts:+.1f} pts</span> vs baseline</span>'
 
     reliable = _count(t["reliable_cells"]) + f'<span class="stat-unit">/{t["cells"]}</span>'
     reliable_sub = f"cells where all {k} trials passed" if k != 1 else "cells whose trial passed"
@@ -117,8 +117,9 @@ def _heat_cell(c: dict) -> str:
     label = f"{where}: {c['passed']} of {c['planned']} passed"
     if c["skipped"]:
         label += f", {c['skipped']} skipped"
+    fault = ' data-fault' if c.get("faults") else ""    # tokens.css draws a small bolt glyph
     return (f'<button class="heat heat-{heat_level(c["passed"], c["planned"])}" type="button" '
-            f'data-cell="{esc(c["id"])}" aria-pressed="false" aria-label="{esc(label)}">'
+            f'data-cell="{esc(c["id"])}"{fault} aria-pressed="false" aria-label="{esc(label)}">'
             f'{c["passed"]}/{c["planned"]}</button>')
 
 
@@ -127,7 +128,9 @@ def _total(x: dict) -> str:
 
 
 def _matrix(view: dict) -> str:
-    head = "".join(f'<th class="variant" scope="col" title="{esc(v["description"])}">{esc(v["name"])}</th>'
+    # <wbr> after each "_": a long variant name may wrap there when the drawer narrows the matrix.
+    head = "".join(f'<th class="variant" scope="col" title="{esc(v["description"])}">'
+                   f'{esc(v["name"]).replace("_", "_<wbr>")}</th>'
                    for v in view["variants"])
     rows = "".join(
         f'<tr><th class="task" scope="row">{esc(r["task"])}</th>'
@@ -152,23 +155,39 @@ def _matrix(view: dict) -> str:
 # ------------------------------------------------------------------ drawer
 
 
+_EVENTS = {"fault": ("bolt", "Fault"), "recovery": ("check", "Recovered")}
+
+
 def render_timeline(steps: list[dict]) -> str:
-    """The <ol class="timeline"> for one trial's steps (tones come from the run view)."""
+    """The <ol class="timeline"> for one trial's steps (tones and fault/recovery events
+    come from the run view). An event step swaps its dot for an icon marker and adds
+    its note on a tinted line: warn for the fault, pass for the recovery."""
     items = []
     for s in steps:
         tone = s.get("tone", "ok")
+        event = s.get("event") if s.get("event") in _EVENTS else None
         target, label = s.get("target", ""), s.get("label")
         action = f"{s['action']} “{label}”" if label else f"{s['action']} {target}".strip()
-        meta = s.get("url", "") + (f" · {target}" if label else "")
+        # the target adds nothing when it is just the label as a text selector
+        shown = label and target and target != f"text={label}"
+        meta = s.get("url", "") + (f" · {target}" if shown else "")
         lines = [f'<p class="step-action">{esc(action)}</p>', f'<p class="step-meta">{esc(meta)}</p>']
         if "value" in s:
             lines.append(f'<p class="step-meta">typed “{esc(s["value"])}”</p>')
         if s.get("error"):
             lines.append(f'<p class="step-error">{esc(s["error"])}</p>')
+        dot = '<span class="step-dot"></span>'
+        if event:
+            name, said = _EVENTS[event]
+            lines.append(f'<p class="step-note">{icon(name)}<span class="sr-only">{said}: </span>'
+                         f'{esc(s.get("event_note", ""))}</p>')
+            dot = f'<span class="step-dot step-mark">{icon(name)}</span>'
         if tone == "fail":
             lines.append('<span class="sr-only">the failed trial ended on this step</span>')
         cls = "step" if tone == "ok" else f"step step-{tone}"
-        items.append(f'<li class="{cls}"><span class="step-dot"></span><div>{"".join(lines)}</div></li>')
+        if event:
+            cls += f" step-{event}"
+        items.append(f'<li class="{cls}">{dot}<div>{"".join(lines)}</div></li>')
     return f'<ol class="timeline">{"".join(items)}</ol>'
 
 
@@ -203,18 +222,26 @@ def _panel(cell: dict) -> str:
     chips = "".join(chip(_TRIAL_CHIP.get(t["status"], "neutral"), f"t{t['trial']} {t['status']}")
                      for t in trials)
     focus = next((t for t in trials if t["status"] == "failed"), trials[-1])
+    if focus.get("fault") and focus.get("fault_fired"):
+        chips += _event_chip("warn", "bolt", focus["fault"].replace("_", " "))
+    if focus.get("recovery_step") is not None:
+        chips += _event_chip("pass", "check", "recovered")
     trace = render_timeline(focus["steps"]) if focus["steps"] else '<p class="muted">No steps recorded.</p>'
     if focus["final"]:
-        trace += f'<p class="step-meta">final message: “{esc(focus["final"])}”</p>'
-    replay = (f'<a class="btn" href="{esc(focus["replay"])}" target="_blank" rel="noopener">'
-              f'{icon("play")}Open replay</a>' if focus.get("replay")
-              else '<div class="replay-empty">replay not recorded</div>')
+        trace += f'<p class="step-meta step-final">final message: “{esc(focus["final"])}”</p>'
+    replay = (f'<section><h3 class="label">Replay</h3><a class="btn" href="{esc(focus["replay"])}" '
+              f'target="_blank" rel="noopener">{icon("play")}Open replay</a></section>'
+              if focus.get("replay") else "")              # no placeholder when none was recorded
     return (
         f'<template id="panel-{esc(cell["id"])}">{head}<div class="row">{chips}</div>'
         f'<section><h3 class="label">Checks · trial t{focus["trial"]}</h3>{_checks(focus)}</section>'
-        f'<section><h3 class="label">Trace</h3>{trace}</section>'
-        f'<section><h3 class="label">Replay</h3>{replay}</section></template>'
+        f'<section><h3 class="label">Trace</h3>{trace}</section>{replay}</template>'
     )
+
+
+def _event_chip(kind: str, glyph: str, text: str) -> str:
+    """A verdict chip led by an icon (the fault bolt, the recovery check) instead of a dot."""
+    return f'<span class="chip chip-{kind} chip-event">{icon(glyph)}{esc(text)}</span>'
 
 
 def _drawer(view: dict) -> str:
