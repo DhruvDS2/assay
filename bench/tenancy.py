@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -500,7 +501,9 @@ def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[st
     """Sidebar + top bar around `main`. crumbs: (label, href); the last is the current page.
     Matrix links to the latest run with structured results; pages that don't exist yet
     are disabled. Counts are real and shown only when non-zero: Runs counts runs, Review
-    queue counts the items still waiting for a verdict (`pending`)."""
+    queue counts the items still waiting for a verdict (`pending`). In demo mode
+    (GT_DEMO=1, set by `make demo`) the disabled items are left out entirely."""
+    demo_mode = os.environ.get("GT_DEMO") == "1"
     latest = next((r for r in runs if r.has_results), None)
     hrefs = {"runs": "/", "matrix": f"/runs/{latest.id}?tab=summary" if latest else None,
              "review": "/review", "keys": "/keys"}
@@ -512,7 +515,8 @@ def _shell(tenant: Tenant, runs: list[Run], *, title: str, crumbs: list[tuple[st
             inner += f'<span class="chip count mono">{counts[key]}</span>'
         href = hrefs.get(key)
         if href is None:
-            items.append(f'<a class="nav-item" role="link" aria-disabled="true">{inner}</a>')
+            if not demo_mode:
+                items.append(f'<a class="nav-item" role="link" aria-disabled="true">{inner}</a>')
         else:
             current = ' aria-current="page"' if key == active else ""
             items.append(f'<a class="nav-item" href="{esc(href)}"{current}>{inner}</a>')

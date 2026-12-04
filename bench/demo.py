@@ -241,6 +241,7 @@ def _serve(root: Path) -> int:
 
     reset(root)
     os.environ["DEMO_REPLAY"] = "1"      # "New run" replays the fixture: no agent, $0
+    os.environ["GT_DEMO"] = "1"          # recording mode: the sidebar hides pages that don't exist yet
     server = uvicorn.Server(uvicorn.Config(demo_app(root), host="127.0.0.1", port=PORT,
                                            log_level="warning"))
 

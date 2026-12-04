@@ -102,6 +102,18 @@ def test_get_demo_resets_signs_in_and_opens_run_1(tmp_path):
         assert name in page.text                           # the matrix is on the page
 
 
+def test_demo_mode_hides_unbuilt_nav_items_and_the_normal_app_keeps_them(tmp_path, monkeypatch):
+    client = TestClient(demo.demo_app(tmp_path))
+    client.get("/demo")
+    monkeypatch.delenv("GT_DEMO", raising=False)
+    normal = client.get("/runs/1").text
+    assert 'aria-disabled="true"' in normal and "Agents" in normal and "Settings" in normal
+    monkeypatch.setenv("GT_DEMO", "1")
+    shown = client.get("/runs/1").text
+    assert 'aria-disabled="true"' not in shown and "Agents" not in shown and "Settings" not in shown
+    assert "Review queue" in shown and "API keys" in shown  # the real pages stay
+
+
 def test_slow_load_is_standalone_and_fires_once_with_a_delay(seed, tmp_path, monkeypatch):
     # In no condition set: past results and the faults/full matrices are unchanged.
     assert "slow_load" in FAULTS and FAULTS["slow_load"].one_shot
